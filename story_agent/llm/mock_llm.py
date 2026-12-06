@@ -13,6 +13,7 @@ the agents' judgment so that every scheduling path can be exercised on purpose:
   a cast member's name      Scene Director involves them -> Character Agent runs
   "confront"                pivotal, high-tension scene -> Narrative Critic runs
   "betray"                  Chronicler records a major turn -> Plot Planner re-plans
+  a plot node "due now"     Chronicler reports it reached (first one; endings only in the final scene)
 
 The prose is placeholder text.
 """
@@ -23,17 +24,23 @@ import re
 import time
 
 from ..schemas import (
+    CharacterChange,
+    ChronicleDelta,
+    KnowledgeGain,
     BeatSpec,
     CharacterActions,
     CharacterSpec,
     CharacterUpdate,
     Chronicle,
+    ConditionSpec,
     CriticReport,
     EventSpec,
     InitialStateSpec,
     IntentReading,
     LocationSpec,
     NPCAction,
+    NodeSpec,
+    NPCPlanProposal,
     PlotPlan,
     ScenePlan,
     WorldBlueprint,
@@ -55,10 +62,35 @@ def _names(prompt: str, label: str) -> list[str]:
     return [n.strip() for n in _field(prompt, label).split(",") if n.strip()]
 
 
+def _due_node(prompt: str, *, ending: bool) -> list[str]:
+    """The first plot node the Chronicler's prompt marks as due now (an ending one in the final scene)."""
+    pattern = r"^- (n\d+) \[due now\] ENDING " if ending else r"^- (n\d+) \[due now\] (?!ENDING )"
+    return re.findall(pattern, prompt, re.M)[:1]
+
+
+def _node(title: str, goal: str, *, kind: str = "event", pre: list[ConditionSpec] | None = None,
+          triggers: list[ConditionSpec] | None = None, people: list[str] | None = None, group: str = "",
+          alternative_to: str = "", foreshadowing: list[str] | None = None) -> NodeSpec:
+    return NodeSpec(title=title, goal=goal, kind=kind, preconditions=pre or [], triggers=triggers or [],
+                    people=people or [], foreshadowing=foreshadowing or [], consequences=[f"After: {title}"],
+                    after=[], group=group, alternative_to=alternative_to)
+
+
+def _cond(kind: str, subject: str = "", value: str = "") -> ConditionSpec:
+    return ConditionSpec(kind=kind, subject=subject, value=value)
+
+
 class MockLLM(LLMClient):
     name = "mock"
 
-    def __init__(self, delay: float = 0.0, inject_critic_rejection: bool = False):
+    def __init__(self, delay: float = 0.0, inject_critic_rejection: bool = False,
+                 delta_script: list[ChronicleDelta] | None = None):
+        # Scripted deltas are returned, in order, by the next Chronicler calls (tests and evaluations).
+        self.delta_script = list(delta_script or [])
+        # When set, every Chronicler call reports this delta (after the script runs out), including the
+        # re-records of a local repair: "the model keeps describing the same change". Evaluations set it
+        # per step and clear it afterwards.
+        self.fixed_delta: ChronicleDelta | None = None
         self.delay = delay
         self.inject_critic_rejection = inject_critic_rejection
         self.calls: list[tuple[str, str]] = []
@@ -78,6 +110,8 @@ class MockLLM(LLMClient):
             CharacterActions: self._characters,
             CriticReport: self._critic,
             Chronicle: self._chronicle,
+            ChronicleDelta: self._delta,
+            NPCPlanProposal: self._npc_plan,
         }
         if schema not in builders:
             raise LLMError(f"MockLLM cannot produce {schema.__name__}")
@@ -135,11 +169,15 @@ class MockLLM(LLMClient):
                 BeatSpec(act=2, title="A new direction", description=f"The plot turns: {request}", tension_target=6),
                 BeatSpec(act=3, title="New resolution", description="The new thread resolves.", tension_target=8),
             ]
+            nodes = [_node("A new lead", f"The new direction takes shape: {request}")]
         elif reason:
             beats = [
                 BeatSpec(act=2, title="Aftermath", description="Everyone reacts to the betrayal.", tension_target=7),
                 BeatSpec(act=3, title="Final reckoning", description="The betrayal is answered.", tension_target=9),
             ]
+            nodes = [_node("Answering the betrayal", "Wren decides what the betrayal costs.",
+                           triggers=[_cond("tension_at_least", value="6")]),
+                     _node("The bell rings again", "The harbour is free and the bell rings.", kind="ending")]
         else:
             beats = [
                 BeatSpec(act=1, title="The silent bell", description="Wren notices the bell is silent.", tension_target=3),
@@ -148,9 +186,18 @@ class MockLLM(LLMClient):
                 BeatSpec(act=2, title="The mentor's lie", description="Marsh's secret comes out.", tension_target=8),
                 BeatSpec(act=3, title="Ringing the bell", description="Wren confronts the Warden and resolves the mystery.", tension_target=9),
             ]
+            nodes = [
+                _node("Marsh's warning", "Old Marsh warns Wren away from the bell.", group="first lead",
+                      pre=[_cond("character_alive", "Old Marsh")], triggers=[_cond("character_present", "Old Marsh")],
+                      people=["Old Marsh"], foreshadowing=["Why is the bell silent?"]),
+                _node("Ilse's bargain", "Ilse offers Wren a dangerous deal.", group="first lead",
+                      pre=[_cond("character_alive", "Ilse")], triggers=[_cond("at_location", "The Drowned Market")],
+                      people=["Ilse"]),
+                _node("Ilse's ledger", "Wren finds the ledger Ilse kept.", alternative_to="Ilse's bargain"),
+            ]
         return PlotPlan(central_conflict="Wren must break the Warden's hold on the harbour.", beats=beats,
                         target_turns=6, pacing_style="Slow build, sharp climb in act two, quiet resolution.",
-                        rationale="A short mystery arc.")
+                        rationale="A short mystery arc.", next_nodes=nodes)
 
     @staticmethod
     def _intent(prompt: str) -> IntentReading:
@@ -211,6 +258,49 @@ class MockLLM(LLMClient):
                                 agency_issues=[], quality_issues=[], rewrite_guidance="Use an oil lamp instead.")
         return CriticReport(verdict="pass", causality_issues=[], consistency_issues=[], agency_issues=[],
                             quality_issues=[], rewrite_guidance="")
+
+    @staticmethod
+    def _npc_plan(prompt: str) -> NPCPlanProposal:
+        """Behind the scenes: go to the first known place that is not where the character is now."""
+        name = _field(prompt, "CHARACTER TO PLAN FOR")
+        places = [p.strip() for p in _field(prompt, "KNOWN PLACES").split(";") if p.strip()]
+        here = re.search(rf"{re.escape(name)} is at: (.*)\.$", prompt, re.M)
+        current = here.group(1).strip() if here else ""
+        destination = next((p for p in places if p.casefold() != current.casefold()), "")
+        return NPCPlanProposal(name=name, goal="Find out what the protagonist has learned.",
+                               plan=f"Watch the protagonist from a distance, then slip away to {destination or 'safety'}.",
+                               mood="watchful", destination=destination, minutes_from_now=90,
+                               public_description=f"{name} hurries off toward {destination or 'the harbour'}.")
+
+    def _delta(self, prompt: str) -> ChronicleDelta:
+        if self.delta_script:
+            return self.delta_script.pop(0)
+        if self.fixed_delta is not None:
+            return self.fixed_delta.model_copy(deep=True)
+        mode = _field(prompt, "SEGMENT TYPE")
+        action = _field(prompt, "PLAYER ACTION")
+        if action.startswith("(no direct action"):
+            action = ""
+        ended = mode == "ending"
+        return ChronicleDelta(
+            location="The Lamp Tower", time_label="Night", minutes_passed=10,
+            situation=f"After: {action}" if action else "The story begins.",
+            protagonist_condition="Determined", item_moves=[], new_characters=[],
+            characters_entered=["Old Marsh"], characters_left=[],
+            character_changes=[CharacterChange(name="Old Marsh", status="At the tower", disposition="Wary",
+                                               memory=f"Wren {action.lower()}" if action else "Wren arrived at dusk.",
+                                               died=False, revived=False)],
+            knowledge_gained=[KnowledgeGain(character="Old Marsh", fact=f"Wren chose to: {action}",
+                                            source="witnessed", told_by="")] if action else [],
+            threads_opened=[], threads_resolved=["Why is the bell silent?"] if ended else [],
+            tension=5, summary=f"Wren investigates the silent bell. Latest: {action or 'the opening'}.",
+            new_key_events=[EventSpec(description=f"Wren acted: {action or 'arrived at the tower'}",
+                                      significance="major", consequences="The mystery deepens.")],
+            beat_completed=mode in ("advance", "revision"),
+            major_turn="betray" in action.lower(),
+            suggested_choices=[] if ended else ["Climb the tower", "Question Old Marsh", "Walk into the fog"],
+            nodes_reached=_due_node(prompt, ending=ended) if (action or ended) and mode != "opening" else [],
+        )
 
     @staticmethod
     def _chronicle(prompt: str) -> Chronicle:

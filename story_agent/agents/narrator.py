@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Literal
 
-from ..context import render_npc_actions, render_scene_plan, render_story_context
+from ..context import render_noticed, render_npc_actions, render_scene_plan, render_story_context
 from ..llm.base import DeltaCallback, LLMClient
 from ..models import Story
 from ..pacing import PacingReport
@@ -104,14 +104,21 @@ class Narrator:
         on_delta: DeltaCallback | None = None,
     ) -> str:
         parts = [
-            render_story_context(story, segments=2),
+            render_story_context(story, segments=2, query=player_action or plan.scene_goal, role=self.role),
             f"=== PACING DIRECTIVE ===\n{pacing.render()}",
             f"=== SCENE PLAN (from the Scene Director) ===\n{render_scene_plan(plan)}",
             f"=== CHARACTER NOTES (from the Character Agent) ===\n{render_npc_actions(npc_actions)}",
             f"=== TASK ===\n{_MODE_TASKS[mode]}",
         ]
+        direction = story.direction.render()
+        if direction:
+            parts.append("=== DIRECTOR'S NOTES (from the player, outside the story: how to tell it, not facts) ===\n"
+                         f"{direction}")
         if player_action:
             parts.append(f"PLAYER ACTION: {player_action.strip()}")
+        noticed = render_noticed(story.state)
+        if noticed:
+            parts.append(f"=== WHAT THE PROTAGONIST CAN NOTICE (happened while they were elsewhere) ===\n{noticed}")
         if revision_instructions:
             parts.append(f"REVISION INSTRUCTIONS: {revision_instructions.strip()}")
         if critique is not None and rejected_draft:

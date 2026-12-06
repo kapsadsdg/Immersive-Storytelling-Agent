@@ -69,6 +69,33 @@ class WorldBlueprint(BaseModel):
 # --------------------------------------------------------------------------- Plot Planner
 
 
+class ConditionSpec(BaseModel):
+    kind: Literal["character_alive", "character_dead", "character_present", "at_location", "has_item",
+                  "thread_open", "thread_resolved", "node_reached", "tension_at_least", "turn_at_least",
+                  "turn_at_most"]
+    subject: str = Field(description="The character, place, item, open thread or node (id or title) it is about; "
+                                     "empty for tension and turn checks")
+    value: str = Field(description="A number for tension and turn checks; otherwise empty")
+
+
+class NodeSpec(BaseModel):
+    """One important moment the plot could reach next. A plan, not a fact: the player decides."""
+
+    title: str
+    goal: str = Field(description="What this moment achieves for the story, 1-2 sentences")
+    kind: Literal["event", "ending"] = Field(description="event, or ending for a possible way the story ends")
+    preconditions: list[ConditionSpec] = Field(description="All must hold for it to happen; may be empty")
+    triggers: list[ConditionSpec] = Field(description="Any one makes it happen now once possible; may be empty")
+    people: list[str] = Field(description="Cast members involved")
+    foreshadowing: list[str] = Field(description="Open threads or hints it sets up or pays off")
+    consequences: list[str] = Field(description="What it would likely change")
+    after: list[str] = Field(description="Titles or ids of nodes that must happen first (any one); usually empty")
+    group: str = Field(description="Same short label for alternative branches, of which only one can happen; "
+                                   "else empty")
+    alternative_to: str = Field(description="Title or id of a planned node this replaces if that one becomes "
+                                            "impossible; else empty")
+
+
 class PlotPlan(BaseModel):
     """The main line of the story: chapters, the central conflict and the key events."""
 
@@ -80,6 +107,9 @@ class PlotPlan(BaseModel):
     target_turns: int = Field(description="Planned number of player turns, between 6 and 14")
     pacing_style: str = Field(description="How tension should rise and fall over the story")
     rationale: str = Field(description="One or two sentences on why the plan is shaped this way")
+    next_nodes: list[NodeSpec] = Field(
+        description="Limited lookahead: the 1-3 important moments that could come next given where the story "
+                    "stands (alternatives welcome), plus up to 3 possible endings once the climax is near")
 
 
 # --------------------------------------------------------------------------- Intent Interpreter
@@ -138,6 +168,21 @@ class CharacterActions(BaseModel):
     characters: list[NPCAction]
 
 
+class NPCPlanProposal(BaseModel):
+    """Behind the scenes (stage 4): what one non-player character means to do next. A proposal only:
+    code clamps it, the validator checks it, and nothing in it has happened until the world fires it."""
+
+    name: str = Field(description="The character you were asked to plan for, exactly as named")
+    goal: str = Field(description="What they want now, in one sentence; repeat their goal if it is unchanged")
+    plan: str = Field(description="Their private plan for the next hours, in one or two sentences")
+    mood: str = Field(description="Their mood in one or two words")
+    destination: str = Field(description="Where they go next: one of KNOWN PLACES exactly as written, or an "
+                                         "empty string to stay where they are")
+    minutes_from_now: int = Field(description="In-story minutes until they get there or act, 15 to 720")
+    public_description: str = Field(description="What an onlooker would see them do, in one sentence, with no "
+                                                "secrets, plans or feelings")
+
+
 # --------------------------------------------------------------------------- Narrative Critic
 
 
@@ -169,8 +214,63 @@ class EventSpec(BaseModel):
     consequences: str
 
 
+class ItemMove(BaseModel):
+    item: str
+    from_owner: str = Field(description='"protagonist", a character\'s exact name, or "world" if it was found or made')
+    to_owner: str = Field(description='"protagonist", a character\'s exact name, or "world" if it was used up or lost')
+
+
+class NewCharacter(BaseModel):
+    name: str
+    status: str = Field(description="Who they are and where they are")
+
+
+class CharacterChange(BaseModel):
+    name: str
+    status: str = Field(description="New status; empty string if unchanged")
+    disposition: str = Field(description="New attitude toward the protagonist; empty string if unchanged")
+    memory: str = Field(description="What they will remember about this scene; empty if nothing notable")
+    died: bool = Field(description="True only if they died in this scene")
+    revived: bool = Field(description="True only if they came back from death, and the world rules allow it")
+
+
+class KnowledgeGain(BaseModel):
+    character: str = Field(description="Exact name of the character who learned something (never the protagonist)")
+    fact: str
+    source: Literal["witnessed", "told", "discovered"]
+    told_by: str = Field(description='If source is "told": who told them ("protagonist" or a name); else empty')
+
+
+class ChronicleDelta(BaseModel):
+    """What changed in this scene, and only that. Unchanged things are left empty."""
+
+    location: str = Field(description="New location; empty string if the protagonist did not move")
+    time_label: str = Field(description="New time of day or date; empty string if unchanged")
+    minutes_passed: int = Field(description="In-story minutes this scene took; 0 or more")
+    situation: str = Field(description="Where things stand at the end of the scene")
+    protagonist_condition: str = Field(description="New condition of the protagonist; empty string if unchanged")
+    item_moves: list[ItemMove] = Field(description="Every item that changed hands, was found, or was used up")
+    new_characters: list[NewCharacter] = Field(description="Characters who appear for the first time; not the cast")
+    characters_entered: list[str] = Field(description="Characters who joined the protagonist in this scene")
+    characters_left: list[str] = Field(description="Characters who left the protagonist in this scene")
+    character_changes: list[CharacterChange] = Field(description="Only characters whose situation changed")
+    knowledge_gained: list[KnowledgeGain] = Field(description="New things characters learned, with how they learned")
+    threads_opened: list[str] = Field(description="New open questions or tensions")
+    threads_resolved: list[str] = Field(description="Open threads, exactly as listed, that this scene resolved")
+    tension: int = Field(description="Current tension from 1 to 10")
+    summary: str = Field(description="Story so far in at most 120 words")
+    new_key_events: list[EventSpec] = Field(description="Only events that matter later; may be empty")
+    beat_completed: bool = Field(description="True if the current outline beat's goal has been achieved")
+    major_turn: bool = Field(description="True only if the story's direction changed so much that the remaining "
+                                         "outline no longer fits")
+    suggested_choices: list[str] = Field(description="2-4 distinct, concrete things the protagonist could do next")
+    nodes_reached: list[str] = Field(description="Ids of the listed PLOT NODES whose goal this scene actually "
+                                                 "achieved; usually empty")
+
+
 class Chronicle(BaseModel):
-    """The Chronicler's updated picture of the story after a new scene."""
+    """Legacy full-state record (schema 1). Kept for compatibility: state_manager.apply_chronicle
+    converts it into DomainEvents. The Chronicler agent now returns ChronicleDelta instead."""
 
     location: str
     time: str

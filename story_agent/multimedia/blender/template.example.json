@@ -1,0 +1,33 @@
+{
+  "format": "immersive-storyteller-blender-template",
+  "blend": "harbour_scene.blend",
+  "width": 1280,
+  "height": 720,
+  "fps": 24,
+  "engine": "",
+  "cameras": {
+    "establishing": "Cam_Establishing",
+    "wide": "Cam_Wide",
+    "medium": "Cam_Medium",
+    "close_up": "Cam_CloseUp",
+    "over_shoulder": "Cam_OverShoulder",
+    "default": "Cam_Wide"
+  },
+  "lights": {
+    "night": "Lights_Night",
+    "storm": "Lights_Night",
+    "day": "Lights_Day",
+    "default": "Lights_Dusk"
+  },
+  "locations": {
+    "loc_the_lamp_tower": "Set_LampTower",
+    "default": "Set_Harbour"
+  },
+  "characters": {
+    "npc_old_marsh": {
+      "object": "Rig_OldMarsh",
+      "actions": {"idle": "OldMarsh_Idle", "talk": "OldMarsh_Talk", "walk": "OldMarsh_Walk"}
+    }
+  },
+  "marks": ["Mark_A", "Mark_B", "Mark_C"]
+}

@@ -183,3 +183,27 @@ def test_openai_quota_error_becomes_llm_error(openai_env):
     llm.client = llm.client.with_options(max_retries=0)
     with pytest.raises(LLMError, match="429"):
         llm.structured(role="intent_interpreter", system="s", prompt="p", schema=IntentReading)
+
+
+def test_token_usage_reaches_turn_metrics(anthropic_env, openai_env):
+    from story_agent.models import TurnMetrics
+    from story_agent.telemetry import InstrumentedLLM, turn_scope
+
+    def anthropic_handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=anthropic_message(json.dumps(DECISION)))
+
+    def openai_handler(request: httpx2.Request) -> httpx2.Response:
+        body = chat_completion(json.dumps(DECISION))
+        body["usage"] = {"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10}
+        return httpx2.Response(200, json=body)
+
+    claude = InstrumentedLLM(AnthropicLLM("claude-opus-5-5", {}, refusal_fallback=False,
+                                          http_client=httpx2.Client(transport=httpx2.MockTransport(anthropic_handler))))
+    gpt = InstrumentedLLM(OpenAILLM("gpt-4.1", http_client=httpx2.Client(transport=httpx2.MockTransport(openai_handler))))
+    metrics = TurnMetrics()
+    with turn_scope(metrics):
+        claude.structured(role="intent_interpreter", system="s", prompt="p", schema=IntentReading)
+        gpt.structured(role="scene_director", system="s", prompt="p", schema=IntentReading)
+    assert [(c.agent, c.model, c.input_tokens, c.output_tokens) for c in metrics.calls] == [
+        ("intent_interpreter", "claude-opus-5-5", 10, 10), ("scene_director", "gpt-4.1", 7, 3)]
+    assert metrics.token_totals() == (17, 13)

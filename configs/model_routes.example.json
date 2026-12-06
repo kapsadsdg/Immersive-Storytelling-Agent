@@ -1,0 +1,30 @@
+{
+  "_comment": "Copy to configs/model_routes.json and set MODEL_ROUTES=configs/model_routes.json. Model names come from environment variables (model_env) or the provider default, so this file never pins a model that may be retired. Remove the _comment keys if you like; keys starting with _ are ignored.",
+  "default": "main",
+  "routes": {
+    "main": {
+      "provider": "anthropic",
+      "model_env": "ANTHROPIC_MODEL",
+      "timeout_s": 180,
+      "max_retries": 2,
+      "backoff_s": 1.0,
+      "prompt_cache": true,
+      "capabilities": ["structured", "text", "stream"]
+    },
+    "light": {
+      "provider": "anthropic",
+      "model_env": "ANTHROPIC_LIGHT_MODEL",
+      "effort": "low",
+      "timeout_s": 60,
+      "max_retries": 2,
+      "prompt_cache": true,
+      "capabilities": ["structured"],
+      "fallback": "main"
+    }
+  },
+  "agents": {
+    "intent_interpreter": "light",
+    "chronicler": "light",
+    "narrative_critic": "light"
+  }
+}

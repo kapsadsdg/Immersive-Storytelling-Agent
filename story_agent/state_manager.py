@@ -1,18 +1,27 @@
 """State Manager (deterministic): every change to the story's canonical state goes through here.
 
-The agents propose (a world, a plot plan, a chronicle of what changed); this
-module validates those proposals and commits them. Keeping all state
-transitions in one place makes them testable without a model:
+The agents propose (a world, a plot plan, a record of what changed); this module
+validates those proposals and commits them. Keeping all state transitions in one
+place makes them testable without a model:
 
-* create_story        - World Architect + Plot Planner output -> a fresh Story
-* replace_future_beats- Plot Planner re-plan -> new beats; completed beats stay fixed
-* apply_chronicle     - Chronicler output -> new state, key events, NPC minds, beat progress
-* snapshots           - Story.push_snapshot / restore_last_snapshot, used for retcons
+* create_story         - World Architect + Plot Planner output -> a fresh Story
+* replace_future_beats - Plot Planner re-plan -> new beats; completed beats stay fixed
+* apply_replan         - replace_future_beats plus the new plot nodes ahead (stage 5 story graph)
+* propose_scene        - Chronicler's ChronicleDelta -> events -> validator (nothing applied yet)
+* apply_scene          - accepted events -> reducer, plus key events and beat progress
+* commit_scene         - propose_scene + apply_scene in one step
+* apply_chronicle      - legacy full-state Chronicle -> diffed events -> reducer
+                         (compatibility adapter; trusted input, not validated)
+* snapshots            - Story.push_snapshot / restore_last_snapshot, used for retcons
+
+The state itself only ever changes through state_reducer.apply_events, so
+story.initial_state replayed through story.event_log always equals story.state.
 """
 
 from __future__ import annotations
 
 from .llm.base import LLMError
+from . import plot_graph
 from .models import (
     Beat,
     Character,
@@ -21,11 +30,17 @@ from .models import (
     Location,
     PacingPlan,
     PlotOutline,
+    PlotReport,
     Story,
     StoryState,
+    ValidationReport,
     WorldBible,
+    assign_npc_ids,
 )
-from .schemas import BeatSpec, CharacterSpec, Chronicle, PlotPlan, WorldBlueprint
+from .events import chronicle_to_events, delta_to_events
+from .schemas import BeatSpec, CharacterSpec, Chronicle, ChronicleDelta, EventSpec, PlotPlan, WorldBlueprint
+from .state_reducer import apply_events
+from .state_validator import ValidationResult, validate_events
 
 
 def clamp(value: int, low: int, high: int) -> int:
@@ -110,7 +125,7 @@ def create_story(theme: str, bp: WorldBlueprint, plan: PlotPlan, language: str =
         inventory=list(init.inventory),
         present_characters=[],
         characters=[
-            CharacterState(name=c.name, status="not yet met", disposition="unknown",
+            CharacterState(name=c.name, status="not yet met", disposition="unknown", goal=c.motivation,
                            knowledge=_merge([], specs[c.name].knowledge, CharacterState.MAX_KNOWLEDGE))
             for c in cast
         ],
@@ -118,8 +133,9 @@ def create_story(theme: str, bp: WorldBlueprint, plan: PlotPlan, language: str =
         tension=clamp(beats[0].tension_target, 1, 10),
         summary="",
     )
+    assign_npc_ids(state.characters)
 
-    return Story(
+    story = Story(
         theme=theme.strip(),
         world=world,
         protagonist=protagonist,
@@ -127,7 +143,11 @@ def create_story(theme: str, bp: WorldBlueprint, plan: PlotPlan, language: str =
         pacing=PacingPlan(target_turns=clamp(plan.target_turns, 4, 20), style=plan.pacing_style.strip()),
         outline=PlotOutline(beats=beats, central_conflict=plan.central_conflict.strip()),
         state=state,
+        initial_state=state.model_copy(deep=True),
     )
+    plot_graph.add_nodes(story, plan.next_nodes)
+    plot_graph.settle(story, PlotReport())
+    return story
 
 
 # --------------------------------------------------------------------------- outline
@@ -152,57 +172,88 @@ def replace_future_beats(story: Story, plan: PlotPlan, reason: str) -> bool:
     return True
 
 
-# --------------------------------------------------------------------------- chronicle
+def apply_replan(story: Story, plan: PlotPlan, reason: str, report: PlotReport | None = None) -> bool:
+    """A Plot Planner re-plan: new future beats and new plot nodes ahead. History is never touched: completed
+    beats, reached nodes, segments, key events and the event log stay exactly as committed."""
+    changed = replace_future_beats(story, plan, reason)
+    before = len(story.outline.graph.nodes), [n.status for n in story.outline.graph.nodes]
+    plot_graph.refresh(story, plan.next_nodes, reason, report)
+    if not plan.next_nodes:
+        plot_graph.settle(story, report or PlotReport())  # a new current beat may need a node ahead
+    return changed or before != (len(story.outline.graph.nodes), [n.status for n in story.outline.graph.nodes])
 
 
-def apply_chronicle(story: Story, c: Chronicle, ending: bool) -> None:
-    """Commit the Chronicler's record: state, key events, character minds and beat progress."""
+# --------------------------------------------------------------------------- scene commit
+
+
+def _progress(story: Story, *, key_events: list[EventSpec], beat_completed: bool, choices: list[str],
+              ending: bool, before: StoryState | None = None, nodes_reached: list[str] | None = None,
+              plot: PlotReport | None = None) -> None:
+    """Record key events and move the outline and the plot nodes forward. Called after the scene's state
+    is applied; `before` is the state the scene started from."""
     beat = story.outline.current_beat()
     if beat is not None:
         beat.turns_spent += 1
-
-    known = {cs.name.lower(): cs for cs in story.state.characters}
-    protagonist = story.protagonist.name.lower()
-    for upd in c.character_updates:
-        name = upd.name.strip()
-        if not name or name.lower() == protagonist:
-            continue
-        old = known.get(name.lower())
-        known[name.lower()] = CharacterState(
-            name=old.name if old else name,
-            status=upd.status,
-            disposition=upd.disposition,
-            knowledge=_merge(old.knowledge if old else [], upd.learned, CharacterState.MAX_KNOWLEDGE),
-            memories=_merge(old.memories if old else [], [upd.memory], CharacterState.MAX_MEMORIES),
-        )
-
-    turn = story.state.turn + 1
-    story.state = StoryState(
-        turn=turn,
-        location=c.location or story.state.location,
-        time=c.time or story.state.time,
-        situation=c.situation,
-        protagonist_condition=c.protagonist_condition,
-        inventory=[i for i in c.inventory if i.strip()],
-        present_characters=[p for p in c.present_characters if p.strip()],
-        characters=list(known.values()),
-        open_threads=[t for t in c.open_threads if t.strip()],
-        tension=clamp(c.tension, 1, 10),
-        summary=c.summary.strip() or story.state.summary,
-    )
+    turn = story.state.turn
     story.events.extend(
         KeyEvent(turn=turn, description=e.description, significance=e.significance, consequences=e.consequences)
-        for e in c.new_key_events
+        for e in key_events
         if e.description.strip()
     )
-
+    done = ""
     if ending:
         if beat is not None:
             beat.status = "done"
+            done = beat.id
         story.status = "concluded"
         story.choices = []
-        return
-    if c.beat_completed and beat is not None:
-        beat.status = "done"
-        story.outline.activate_next()
-    story.choices = [ch for ch in c.suggested_choices if ch.strip()][:4]
+    else:
+        if beat_completed and beat is not None:
+            beat.status = "done"
+            done = beat.id
+            story.outline.activate_next()
+        story.choices = [ch for ch in choices if ch.strip()][:4]
+    plot_graph.after_scene(story, before if before is not None else story.state, reached=nodes_reached or [],
+                           beat_done=done, ending=ending, report=plot if plot is not None else PlotReport())
+
+
+def propose_scene(story: Story, delta: ChronicleDelta, *, involved: list[str] | None = None) -> ValidationResult:
+    """Turn the Chronicler's delta into events and validate them, without changing anything (stage 3 repair)."""
+    proposed = delta_to_events(story.state, delta, protagonist_name=story.protagonist.name,
+                               involved=involved or [])
+    return validate_events(story.state, proposed, story.world)
+
+
+def apply_scene(story: Story, delta: ChronicleDelta, result: ValidationResult, *, ending: bool,
+                plot: PlotReport | None = None) -> ValidationReport:
+    """Apply only the accepted events of a validated proposal, then record key events, beat progress and
+    the plot nodes the scene reached (checked by plot_graph; `plot` collects what happened to the graph)."""
+    before = story.state
+    story.state = apply_events(story.state, result.accepted)
+    story.event_log.extend(result.accepted)
+    _progress(story, key_events=delta.new_key_events, beat_completed=delta.beat_completed,
+              choices=delta.suggested_choices, ending=ending, before=before, nodes_reached=delta.nodes_reached,
+              plot=plot)
+    return ValidationReport(accepted=len(result.accepted), rejected=result.rejected)
+
+
+def commit_scene(story: Story, delta: ChronicleDelta, *, ending: bool, involved: list[str] | None = None,
+                 plot: PlotReport | None = None) -> ValidationReport:
+    """Turn the Chronicler's delta into events, keep only those that pass validation, and apply them.
+
+    Rejected events never touch the state; they are returned in the report so the turn can record them.
+    """
+    return apply_scene(story, delta, propose_scene(story, delta, involved=involved), ending=ending, plot=plot)
+
+
+def apply_chronicle(story: Story, c: Chronicle, ending: bool) -> None:
+    """Legacy adapter: apply a full-state Chronicle as a diff, through the same reducer.
+
+    Anything the Chronicle leaves out stays as it was, instead of being wiped. The input is
+    treated as trusted (not validated), as it was before; new code should use commit_scene.
+    """
+    events = chronicle_to_events(story.state, c, protagonist_name=story.protagonist.name)
+    story.state = apply_events(story.state, events)
+    story.event_log.extend(events)
+    _progress(story, key_events=c.new_key_events, beat_completed=c.beat_completed,
+              choices=c.suggested_choices, ending=ending)

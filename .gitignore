@@ -21,3 +21,9 @@ Thumbs.db
 # Optional sound files are not distributed: add your own locally (see the README.txt in that folder)
 story_agent/web/static/audio/*
 !story_agent/web/static/audio/README.txt
+
+# Evaluation reports are local measurements, not source
+evaluations/results/
+
+# Media made by the optional media plugin (STORY_MEDIA_DIR)
+media/
