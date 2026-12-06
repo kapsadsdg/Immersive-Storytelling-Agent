@@ -43,7 +43,7 @@ story-agent-web = "story_agent.web.app:main"
 include = ["story_agent*"]
 
 [tool.setuptools.package-data]
-story_agent = ["web/static/*.html", "web/static/audio/*"]
+story_agent = ["web/static/*.html", "web/static/audio/*", "multimedia/blender/*.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

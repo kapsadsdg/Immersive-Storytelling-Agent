@@ -1,0 +1,537 @@
+{
+  "$defs": {
+    "Camera": {
+      "additionalProperties": false,
+      "properties": {
+        "slot": {
+          "minLength": 1,
+          "title": "Slot",
+          "type": "string"
+        },
+        "framing": {
+          "enum": [
+            "establishing",
+            "wide",
+            "medium",
+            "close_up",
+            "over_shoulder",
+            "insert"
+          ],
+          "title": "Framing",
+          "type": "string"
+        },
+        "angle": {
+          "enum": [
+            "eye",
+            "high",
+            "low"
+          ],
+          "title": "Angle",
+          "type": "string"
+        },
+        "movement": {
+          "enum": [
+            "static",
+            "pan",
+            "push_in",
+            "pull_out",
+            "handheld"
+          ],
+          "title": "Movement",
+          "type": "string"
+        },
+        "subject_id": {
+          "title": "Subject Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "slot",
+        "framing",
+        "angle",
+        "movement",
+        "subject_id"
+      ],
+      "title": "Camera",
+      "type": "object"
+    },
+    "CastRef": {
+      "additionalProperties": false,
+      "description": "A character in a scene: public information only.",
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "role": {
+          "title": "Role",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "role"
+      ],
+      "title": "CastRef",
+      "type": "object"
+    },
+    "DialogueLine": {
+      "additionalProperties": false,
+      "properties": {
+        "speaker_id": {
+          "minLength": 1,
+          "title": "Speaker Id",
+          "type": "string"
+        },
+        "speaker": {
+          "title": "Speaker",
+          "type": "string"
+        },
+        "text": {
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "speaker_id",
+        "speaker",
+        "text"
+      ],
+      "title": "DialogueLine",
+      "type": "object"
+    },
+    "Lighting": {
+      "additionalProperties": false,
+      "properties": {
+        "preset": {
+          "enum": [
+            "dawn",
+            "day",
+            "dusk",
+            "night",
+            "interior",
+            "storm",
+            "unknown"
+          ],
+          "title": "Preset",
+          "type": "string"
+        },
+        "key": {
+          "enum": [
+            "soft",
+            "hard",
+            "low"
+          ],
+          "title": "Key",
+          "type": "string"
+        },
+        "contrast": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "title": "Contrast",
+          "type": "string"
+        }
+      },
+      "required": [
+        "preset",
+        "key",
+        "contrast"
+      ],
+      "title": "Lighting",
+      "type": "object"
+    },
+    "SceneSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "scene_id": {
+          "minLength": 1,
+          "title": "Scene Id",
+          "type": "string"
+        },
+        "segment_index": {
+          "minimum": 1,
+          "title": "Segment Index",
+          "type": "integer"
+        },
+        "kind": {
+          "enum": [
+            "opening",
+            "advance",
+            "revision",
+            "ending"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "turn": {
+          "minimum": 0,
+          "title": "Turn",
+          "type": "integer"
+        },
+        "story_version": {
+          "minimum": 0,
+          "title": "Story Version",
+          "type": "integer"
+        },
+        "state_exact": {
+          "title": "State Exact",
+          "type": "boolean"
+        },
+        "location_id": {
+          "minLength": 1,
+          "title": "Location Id",
+          "type": "string"
+        },
+        "location": {
+          "title": "Location",
+          "type": "string"
+        },
+        "time": {
+          "title": "Time",
+          "type": "string"
+        },
+        "lighting": {
+          "$ref": "#/$defs/Lighting"
+        },
+        "mood": {
+          "enum": [
+            "calm",
+            "tense",
+            "climax"
+          ],
+          "title": "Mood",
+          "type": "string"
+        },
+        "tension": {
+          "maximum": 10,
+          "minimum": 0,
+          "title": "Tension",
+          "type": "integer"
+        },
+        "character_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Character Ids",
+          "type": "array"
+        },
+        "characters": {
+          "items": {
+            "$ref": "#/$defs/CastRef"
+          },
+          "title": "Characters",
+          "type": "array"
+        },
+        "shots": {
+          "items": {
+            "$ref": "#/$defs/ShotSpec"
+          },
+          "minItems": 1,
+          "title": "Shots",
+          "type": "array"
+        },
+        "duration": {
+          "exclusiveMinimum": 0,
+          "title": "Duration",
+          "type": "number"
+        },
+        "sound": {
+          "items": {
+            "$ref": "#/$defs/SoundCue"
+          },
+          "title": "Sound",
+          "type": "array"
+        },
+        "subtitles": {
+          "items": {
+            "$ref": "#/$defs/SubtitleCue"
+          },
+          "title": "Subtitles",
+          "type": "array"
+        },
+        "source_digest": {
+          "maxLength": 64,
+          "minLength": 64,
+          "title": "Source Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scene_id",
+        "segment_index",
+        "kind",
+        "turn",
+        "story_version",
+        "state_exact",
+        "location_id",
+        "location",
+        "time",
+        "lighting",
+        "mood",
+        "tension",
+        "character_ids",
+        "characters",
+        "shots",
+        "duration",
+        "sound",
+        "subtitles",
+        "source_digest"
+      ],
+      "title": "SceneSpec",
+      "type": "object"
+    },
+    "ShotSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "shot_id": {
+          "minLength": 1,
+          "title": "Shot Id",
+          "type": "string"
+        },
+        "index": {
+          "minimum": 1,
+          "title": "Index",
+          "type": "integer"
+        },
+        "start": {
+          "minimum": 0,
+          "title": "Start",
+          "type": "number"
+        },
+        "duration": {
+          "exclusiveMinimum": 0,
+          "title": "Duration",
+          "type": "number"
+        },
+        "camera": {
+          "$ref": "#/$defs/Camera"
+        },
+        "character_ids": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Character Ids",
+          "type": "array"
+        },
+        "action": {
+          "title": "Action",
+          "type": "string"
+        },
+        "animation": {
+          "enum": [
+            "idle",
+            "talk",
+            "walk",
+            "gesture"
+          ],
+          "title": "Animation",
+          "type": "string"
+        },
+        "narration": {
+          "title": "Narration",
+          "type": "string"
+        },
+        "dialogue": {
+          "items": {
+            "$ref": "#/$defs/DialogueLine"
+          },
+          "title": "Dialogue",
+          "type": "array"
+        },
+        "key_moment": {
+          "title": "Key Moment",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "shot_id",
+        "index",
+        "start",
+        "duration",
+        "camera",
+        "character_ids",
+        "action",
+        "animation",
+        "narration",
+        "dialogue",
+        "key_moment"
+      ],
+      "title": "ShotSpec",
+      "type": "object"
+    },
+    "SoundCue": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "enum": [
+            "music",
+            "ambience",
+            "sfx"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "cue": {
+          "minLength": 1,
+          "title": "Cue",
+          "type": "string"
+        },
+        "start": {
+          "minimum": 0,
+          "title": "Start",
+          "type": "number"
+        },
+        "duration": {
+          "exclusiveMinimum": 0,
+          "title": "Duration",
+          "type": "number"
+        },
+        "volume": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Volume",
+          "type": "number"
+        },
+        "shot_id": {
+          "title": "Shot Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "cue",
+        "start",
+        "duration",
+        "volume",
+        "shot_id"
+      ],
+      "title": "SoundCue",
+      "type": "object"
+    },
+    "SubtitleCue": {
+      "additionalProperties": false,
+      "properties": {
+        "index": {
+          "minimum": 1,
+          "title": "Index",
+          "type": "integer"
+        },
+        "start": {
+          "minimum": 0,
+          "title": "Start",
+          "type": "number"
+        },
+        "end": {
+          "exclusiveMinimum": 0,
+          "title": "End",
+          "type": "number"
+        },
+        "shot_id": {
+          "minLength": 1,
+          "title": "Shot Id",
+          "type": "string"
+        },
+        "speaker_id": {
+          "minLength": 1,
+          "title": "Speaker Id",
+          "type": "string"
+        },
+        "text": {
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "start",
+        "end",
+        "shot_id",
+        "speaker_id",
+        "text"
+      ],
+      "title": "SubtitleCue",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "immersive-storyteller-storyboard",
+      "default": "immersive-storyteller-storyboard",
+      "title": "Format",
+      "type": "string"
+    },
+    "format_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Format Version",
+      "type": "integer"
+    },
+    "generator": {
+      "default": "rules-v1",
+      "title": "Generator",
+      "type": "string"
+    },
+    "story_id": {
+      "title": "Story Id",
+      "type": "string"
+    },
+    "branch_id": {
+      "title": "Branch Id",
+      "type": "string"
+    },
+    "lineage_id": {
+      "title": "Lineage Id",
+      "type": "string"
+    },
+    "namespace": {
+      "title": "Namespace",
+      "type": "string"
+    },
+    "story_version": {
+      "minimum": 0,
+      "title": "Story Version",
+      "type": "integer"
+    },
+    "title": {
+      "title": "Title",
+      "type": "string"
+    },
+    "language": {
+      "title": "Language",
+      "type": "string"
+    },
+    "scenes": {
+      "items": {
+        "$ref": "#/$defs/SceneSpec"
+      },
+      "title": "Scenes",
+      "type": "array"
+    }
+  },
+  "required": [
+    "story_id",
+    "branch_id",
+    "lineage_id",
+    "namespace",
+    "story_version",
+    "title",
+    "language",
+    "scenes"
+  ],
+  "title": "Storyboard",
+  "type": "object",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/immersive-storytelling-agent/schemas/storyboard-v1.json"
+}

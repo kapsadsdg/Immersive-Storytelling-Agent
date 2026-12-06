@@ -43,7 +43,7 @@
   #start { max-width: 720px; margin: 7vh auto; padding: 0 16px; }
   #start h2 { font: 600 30px/1.2 Georgia, "Songti SC", serif; margin: 0 0 8px; }
   #start p { color: var(--muted); margin: 0 0 20px; }
-  textarea, input[type=text] { width: 100%; font: inherit; color: var(--ink); background: var(--panel);
+  textarea, input[type=text], input[type=password] { width: 100%; font: inherit; color: var(--ink); background: var(--panel);
            border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
   textarea:focus, input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
   .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 18px; }
@@ -86,6 +86,24 @@
   .row input { flex: 1; }
   .tools { display: flex; gap: 8px; margin-top: 8px; }
   .tools button { font-size: 12px; padding: 4px 10px; color: var(--muted); }
+  /* stage 6: play modes, drafts, cancel / retry, timeline, developer view, import / export */
+  .modes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
+  .modes button { font-size: 12px; padding: 3px 10px; color: var(--muted); }
+  .modes button[aria-pressed="true"] { color: var(--ink); border-color: var(--accent); }
+  .modes select { font: inherit; font-size: 12px; color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+                  border-radius: 8px; padding: 3px 6px; max-width: 220px; }
+  .modes .hint { flex-basis: 100%; }
+  .segment.provisional { opacity: .7; }
+  .draft { font-size: 12px; color: var(--muted); margin: 0 0 4px; }
+  #status button { font-size: 12px; padding: 1px 10px; margin-left: 8px; }
+  .card.current { border-color: var(--accent); }
+  .row-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+  .row-actions button, a.btn { font-size: 12px; padding: 3px 10px; }
+  a.btn { display: inline-block; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); text-decoration: none; }
+  a.btn:hover { border-color: var(--accent); }
+  .mono { font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); word-break: break-word; }
+  .warn { color: var(--danger); }
+  .import { margin-top: 18px; font-size: 13px; color: var(--muted); }
 
   /* side panel */
   aside { border-left: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; min-height: 0; }
@@ -138,6 +156,7 @@
   <div class="chips" id="examples"></div>
   <button class="primary" id="btn-begin">Begin the story</button>
   <div id="saved" class="hidden"><h3>Continue a story</h3><div id="saved-list"></div></div>
+  <div class="import"><label>Import a save file: <input type="file" id="import-file" accept=".json,application/json"></label></div>
 </section>
 
 <section id="play" class="hidden">
@@ -146,9 +165,23 @@
     <div id="status"></div>
     <div id="composer"><div>
       <div id="choices"></div>
+      <div class="modes" id="modes">
+        <button type="button" data-mode="reader" aria-pressed="true" title="Act, speak, or ask the storyteller for a change">Reader</button>
+        <button type="button" data-mode="character" aria-pressed="false" title="Talk with one character in the scene">Character</button>
+        <button type="button" data-mode="director" aria-pressed="false" title="Direct the story from outside it">Director</button>
+        <select id="talk-to" class="hidden" aria-label="Character to talk with"></select>
+        <select id="direct-cmd" class="hidden" aria-label="What to direct">
+          <option value="scene">Stage the next scene</option>
+          <option value="style">Narration style</option>
+          <option value="pacing">Pacing</option>
+          <option value="plot">Plot ahead</option>
+        </select>
+        <span class="hint hidden" id="mode-hint"></span>
+      </div>
       <form class="row" id="form">
         <input type="text" id="input" autocomplete="off" placeholder="What do you do or say?">
         <button class="primary" id="btn-send">Send</button>
+        <button type="button" id="btn-cancel" class="hidden" title="Stop this turn. Nothing is saved.">Cancel</button>
       </form>
       <div class="tools">
         <button type="button" data-fill="Rewrite the last scene so that ">Revise last scene</button>
@@ -178,6 +211,11 @@ const EXAMPLES = [
   "Das Krokodil baby sucht seine Mama.",
 ];
 let story = null, busy = false, tab = "world", showSecrets = false, live = null, liveRaw = "";
+// Stage 6: the play mode, the last request (for Retry: same request id, so a turn is never played twice),
+// what the server allows (developer view, save export), and the side panel's fetched views.
+let mode = "reader", lastRequest = null, appConfig = {}, timelineData = null, timelineLoading = false;
+let devData = null, devLoading = false;
+const storyUrl = (suffix = "") => `/api/stories/${encodeURIComponent(story.id)}${suffix}`;
 
 // Story prose is plain text with **bold** key moments. Escape first, then add <strong>,
 // so story text can never inject HTML.
@@ -195,7 +233,13 @@ function formatProse(text, streaming = false) {
 // ---------------------------------------------------------------- networking
 async function streamPost(url, body, onEvent) {
   const res = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
-  if (!res.ok) { const err = await res.json().catch(() => ({})); throw new Error(err.detail || res.statusText); }
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    const err = new Error(errorText(body, res));
+    if (res.status === 409) err.code = "conflict";  // stale version or a turn already running: reload and retry
+    else if (res.status === 422) err.code = "invalid";  // the request does not fit its mode: fix it, do not retry
+    throw err;
+  }
   const reader = res.body.getReader(), decoder = new TextDecoder();
   let buf = "";
   for (;;) {
@@ -210,6 +254,12 @@ async function streamPost(url, body, onEvent) {
   }
 }
 
+function errorText(body, res) {
+  const d = body && body.detail;
+  if (Array.isArray(d)) return d.map((x) => x.msg || String(x)).join("; ");
+  return d || res.statusText || "Request failed";
+}
+
 function handleEvent(ev) {
   if (ev.type === "status") setStatus(ev.agent, ev.message, ev.label);
   else if (ev.type === "story") { $("#storytext").innerHTML = `<h2 class="story-title">${esc(ev.title)}</h2>`; }
@@ -218,20 +268,63 @@ function handleEvent(ev) {
     setStatus("intent_interpreter", `${ev.action.toUpperCase()}: ${ev.rationale}${note}`, "Decision");
   }
   else if (ev.type === "delta") {
-    if (!live) { live = document.createElement("div"); live.className = "segment"; liveRaw = ""; $("#storytext").appendChild(live); }
+    if (!live) {
+      // Streamed prose is a draft until the turn is saved; the "done" event re-renders the committed story.
+      const tag = document.createElement("p"); tag.className = "draft";
+      tag.textContent = "Draft: this scene becomes part of the story once the turn is saved.";
+      $("#storytext").appendChild(tag);
+      live = document.createElement("div"); live.className = "segment provisional"; liveRaw = ""; $("#storytext").appendChild(live);
+    }
     liveRaw += ev.text; live.innerHTML = formatProse(liveRaw, true); scrollDown();
   }
   else if (ev.type === "reset") { liveRaw = ""; if (live) live.innerHTML = ""; }
   else if (ev.type === "done") { story = ev.story; live = null; renderAll(ev.result); }
-  else if (ev.type === "error") { live = null; throw new Error(ev.message); }
+  else if (ev.type === "error") { live = null; const err = new Error(ev.message); err.code = ev.code; throw err; }
 }
 
-async function run(url, body) {
-  busy = true; updateComposer();
+async function run(url, body, echo = "") {
+  busy = true; lastRequest = {url, body, echo}; updateComposer();
   sound.startMusic(story?.state?.tension ?? 1);  // a new story starts in the calm band
-  try { await streamPost(url, body, handleEvent); $("#status").innerHTML = ""; }
-  catch (e) { setStatus("", "Something went wrong: " + e.message + ". You can try again."); if (story) { renderStory(); renderChoices(); } }
+  try {
+    await streamPost(url, body, handleEvent);
+    lastRequest = null;
+    $("#status").innerHTML = story ? `<span class="lock">Saved as version ${esc(story.version)}.</span>` : "";
+  }
+  catch (e) {
+    // A failed turn changes nothing: drop the provisional text and show the last committed story again.
+    const retry = e.code !== "conflict" && e.code !== "invalid";
+    if (!retry) lastRequest = null;
+    if (story && e.code === "conflict") { await load(story.id); }
+    else if (story) { renderStory(); renderChoices(); }
+    if (e.code === "invalid" && body.input) $("#input").value = body.input;
+    setStatus("", e.code === "cancelled" ? e.message
+      : e.code === "conflict" ? "The story changed elsewhere, so it was reloaded. Please try again."
+      : e.code === "invalid" ? e.message
+      : "Something went wrong: " + e.message + ". Nothing changed. You can try again.", "", retry && !!story);
+  }
   finally { busy = false; live = null; updateComposer(); sound.stopMusic(); }
+}
+
+// Retry sends the very same request (same request id): if the turn did commit before the connection broke,
+// the server returns that result instead of playing the turn a second time.
+function retryLast() {
+  if (!lastRequest || busy) return;
+  const {url, body, echo} = lastRequest;
+  if (echo) echoInput(echo);
+  run(url, body, echo);
+}
+
+async function cancelTurn() {
+  if (!busy || !story) return;
+  $("#btn-cancel").disabled = true;
+  setStatus("", "Cancelling... nothing from this turn will be saved.");
+  await fetch(storyUrl("/cancel"), {method: "POST"}).catch(() => {});
+}
+
+// A fresh id per action lets the server recognise a retried request and not play the turn twice.
+function newRequestId() {
+  return (window.crypto && crypto.randomUUID) ? crypto.randomUUID().replace(/-/g, "")
+    : Date.now().toString(36) + Math.random().toString(36).slice(2);
 }
 
 // ---------------------------------------------------------------- sound (optional, user-supplied files)
@@ -306,15 +399,20 @@ const sound = {
 };
 
 // ---------------------------------------------------------------- rendering
-function setStatus(agent, msg, label) {
-  const color = agent ? `var(--${agent})` : "var(--muted)";
-  $("#status").innerHTML = `<span class="dot" style="background:${color}"></span><b style="color:${color}">${esc(label || AGENTS[agent] || "")}</b> ${esc(msg)}`;
+function setStatus(agent, msg, label, retry = false) {
+  const color = AGENTS[agent] ? `var(--${agent})` : "var(--muted)";  // only known agents name a colour
+  $("#status").innerHTML = `<span class="dot" style="background:${color}"></span><b style="color:${color}">${esc(label || AGENTS[agent] || "")}</b> ${esc(msg)}`
+    + (retry ? `<button type="button" id="btn-retry">Retry</button>` : "");
 }
 function scrollDown() { const s = $("#scroll"); s.scrollTop = s.scrollHeight; window.scrollTo(0, document.body.scrollHeight); }
 
 function renderStory(result) {
   const w = story.world;
   let html = `<h2 class="story-title">${esc(w.title)}</h2><p class="logline">${esc(w.logline)}</p>`;
+  const br = story.branch || {};
+  if (br.branch_id && br.branch_id !== "main") {
+    html += `<p class="note">Branch: ${esc(br.label || br.branch_id)}${br.fork_turn_id ? ` (shares the story up to ${esc(br.fork_turn_id.replace("_", " "))})` : ""}</p>`;
+  }
   for (const seg of story.segments) {
     if (seg.user_input) html += `<p class="you">${esc(seg.user_input)}</p>`;
     html += `<div class="segment ${seg.kind === "revision" ? "revision" : ""}">${formatProse(seg.text)}</div>`;
@@ -335,14 +433,57 @@ function renderChoices() {
   if (story.status === "concluded") return;
   story.choices.forEach((c, i) => {
     const b = document.createElement("button"); b.type = "button";
-    b.textContent = `${i + 1}. ${c}`; b.onclick = () => send(c); box.appendChild(b);
+    b.textContent = `${i + 1}. ${c}`; b.onclick = () => send(c, "reader"); box.appendChild(b);  // suggestions are actions
   });
 }
 
 function updateComposer() {
   const ended = story?.status === "concluded";
-  document.querySelectorAll("#composer button, #input").forEach((el) => el.disabled = busy || ended);
-  $("#input").placeholder = ended ? "This story has ended. Start a new one from the top bar." : "What do you do or say?";
+  document.querySelectorAll("#composer button:not(#btn-cancel), #composer select, #input").forEach((el) => el.disabled = busy || ended);
+  const cancel = $("#btn-cancel");
+  cancel.classList.toggle("hidden", !(busy && story)); cancel.disabled = false;
+  renderModes();
+  if (ended) $("#input").placeholder = "This story has ended. Start a new one from the top bar.";
+}
+
+// ---------------------------------------------------------------- play modes (stage 6)
+// Reader: actions and requests, as before. Character: words to one character in the scene, never a command.
+// Director: notes on style and pacing, a scene staged now, or the plot ahead; never a direct change of facts.
+function renderModes() {
+  document.querySelectorAll("#modes [data-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === mode)));
+  const talk = $("#talk-to"), cmd = $("#direct-cmd"), hint = $("#mode-hint");
+  talk.classList.toggle("hidden", mode !== "character");
+  cmd.classList.toggle("hidden", mode !== "director");
+  document.querySelector(".tools").classList.toggle("hidden", mode !== "reader");
+  const targets = story?.talk_targets || [];
+  if (mode === "character") {
+    const keep = talk.value;
+    talk.innerHTML = targets.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("")
+      || `<option value="">No one is here</option>`;
+    if (targets.includes(keep)) talk.value = keep;
+  }
+  const dir = story?.direction || {};
+  const hints = {
+    reader: "",
+    character: targets.length ? "Your words go to one character. They answer only from what they know."
+      : "No one is here to talk with. Switch to Reader to act.",
+    scene: "Describe what should happen. It is played now, within the world's rules; facts change only through the scene.",
+    style: `Current style: ${dir.style || "the world's own voice"}. Type a note, or "clear".`,
+    pacing: `Current pacing: ${dir.pacing || "the pacing plan"}. Type slower, steady, faster or normal.`,
+    plot: "Describe the new direction. Only what has not happened yet is re-planned.",
+  };
+  const key = mode === "director" ? cmd.value : mode;
+  hint.textContent = hints[key];
+  hint.classList.toggle("hidden", !hints[key]);
+  const holders = {reader: "What do you do or say?", character: `What do you say to ${talk.value || "them"}?`,
+    scene: "e.g. A storm breaks over the harbour", style: "e.g. terse, present tense, more dialogue",
+    pacing: "slower, steady, faster or normal", plot: "e.g. The warden turns out to be a ghost"};
+  $("#input").placeholder = holders[key];
+}
+
+function echoInput(text) {
+  const p = document.createElement("p"); p.className = "you"; p.textContent = text; $("#storytext").appendChild(p);
+  scrollDown();
 }
 
 const TABS = {
@@ -355,20 +496,25 @@ const TABS = {
       <h4>Places</h4>${w.locations.map((l) => `<div class="card"><b>${esc(l.name)}</b><br>${esc(l.description)}</div>`).join("")}
       <h4>Themes</h4><p>${w.themes.map(esc).join(", ")}</p>
       <h4>Voice</h4><p>${esc(w.narrative_style)}</p>
-      <h4>Pacing plan</h4><p>${esc(story.pacing.style)} About ${story.pacing.target_turns} turns.</p>`;
+      <h4>Pacing plan</h4><p>${esc(story.pacing.style)} About ${esc(story.pacing.target_turns)} turns.</p>
+      ${story.direction && (story.direction.style || story.direction.pacing) ? `<h4>Director's notes</h4><p>${story.direction.style ? "Style: " + esc(story.direction.style) + ". " : ""}${story.direction.pacing ? "Pacing: " + esc(story.direction.pacing) + "." : ""}</p>` : ""}`;
   },
   cast() {
+    // The player view leaves out secrets and NPC motivations; they appear only in a developer view.
     const card = (c, you) => `<div class="card"><b>${esc(c.name)}</b> <span class="role">${you ? "you" : esc(c.role)}</span>
-      <br>${esc(c.description)}<br><i>Wants:</i> ${esc(c.motivation)}
+      <br>${esc(c.description)}${c.motivation ? `<br><i>Wants:</i> ${esc(c.motivation)}` : ""}
       ${showSecrets && c.secret ? `<div class="secret">Secret: ${esc(c.secret)}</div>` : ""}</div>`;
-    return `<label class="lock"><input type="checkbox" id="secrets" ${showSecrets ? "checked" : ""}> Show secrets (spoilers)</label><br><br>`
-      + card(story.protagonist, true) + story.characters.map((c) => card(c, false)).join("");
+    const people = [story.protagonist, ...story.characters];
+    const toggle = people.some((c) => c.secret)
+      ? `<label class="lock"><input type="checkbox" id="secrets" ${showSecrets ? "checked" : ""}> Show secrets (spoilers)</label><br><br>`
+      : `<p class="lock">Everyone has something to hide. You will learn it as the story unfolds.</p>`;
+    return toggle + card(story.protagonist, true) + story.characters.map((c) => card(c, false)).join("");
   },
   state() {
     const s = story.state;
-    return `<h4>Turn ${s.turn}</h4><p><b>${esc(s.location)}</b>, ${esc(s.time)}</p>
+    return `<h4>Turn ${esc(s.turn)}</h4><p><b>${esc(s.location)}</b>, ${esc(s.time)}</p>
       <h4>Now</h4><p>${esc(s.situation)}</p>
-      <h4>Tension ${s.tension}/10</h4><div class="meter"><div style="width:${s.tension * 10}%"></div></div>
+      <h4>Tension ${esc(s.tension)}/10</h4><div class="meter"><div style="width:${Number(s.tension) * 10 || 0}%"></div></div>
       <h4>You</h4><p>${esc(s.protagonist_condition)}</p>
       <h4>Inventory</h4><p>${s.inventory.map(esc).join(", ") || "Nothing"}</p>
       <h4>Present</h4><p>${s.present_characters.map(esc).join(", ") || "No one else"}</p>
@@ -378,16 +524,18 @@ const TABS = {
   },
   outline() {
     const mark = {done: "&#10003;", active: "&#9656;", pending: "&#9675;"};
+    const ahead = story.outline.upcoming_beats || 0;
     return `<p class="lock">Adjustable: ask to change the plot and future beats are rewritten. Completed beats stay.</p>`
       + story.outline.beats.map((b) => `<div class="beat ${b.status}"><span class="mark">${mark[b.status]}</span>
-        <div><div>Act ${b.act}: ${esc(b.title)}</div><div class="role">${esc(b.description)} (tension ${b.tension_target})</div></div></div>`).join("")
+        <div><div>Act ${esc(b.act)}: ${esc(b.title)}</div>${b.description ? `<div class="role">${esc(b.description)}</div>` : ""}</div></div>`).join("")
+      + (ahead ? `<p class="lock">${ahead} more beat${ahead === 1 ? "" : "s"} ahead, hidden until you reach ${ahead === 1 ? "it" : "them"}.</p>` : "")
       + (story.outline.revision_log.length ? `<h4>Revisions</h4><ul>${story.outline.revision_log.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : "")
       + `<h4>Pacing</h4><pre class="pacing">${esc(story.pacing_report)}</pre>`;
   },
   events() {
     if (!story.events.length) return "<p>No key events yet.</p>";
-    return story.events.slice().reverse().map((e) => `<div class="card"><span class="tag ${e.significance}">${e.significance}</span>
-      <span class="role">turn ${e.turn}</span><br>${esc(e.description)}<br><span class="role">${esc(e.consequences)}</span></div>`).join("");
+    return story.events.slice().reverse().map((e) => `<div class="card"><span class="tag ${esc(e.significance)}">${esc(e.significance)}</span>
+      <span class="role">turn ${esc(e.turn)}</span><br>${esc(e.description)}<br><span class="role">${esc(e.consequences)}</span></div>`).join("");
   },
   agents() {
     if (!story.decisions.length) return "<p>No turns yet.</p>";
@@ -396,21 +544,120 @@ const TABS = {
       const seen = new Map();
       for (const s of d.trace || []) { if (!seen.has(s.agent) || (s.ran && !seen.get(s.agent).ran)) seen.set(s.agent, s); }
       return [...seen.values()].sort((a, b) => b.ran - a.ran).map((s) => `<div class="step ${s.ran ? "ran" : "skipped"}">
-        <span class="mark" style="color:var(--${s.agent})">${s.ran ? "&#9679;" : "&#9675;"}</span>
+        <span class="mark" style="color:${AGENTS[s.agent] ? `var(--${s.agent})` : "var(--muted)"}">${s.ran ? "&#9679;" : "&#9675;"}</span>
         <div><b>${esc(AGENTS[s.agent] || s.agent)}</b> <span class="role">${esc(s.reason)}</span></div></div>`).join("");
     };
     return `<p class="lock">Eight agents run on demand. Each turn the Scheduler decides which are needed, and the Policy Guard checks the decision.</p>`
-      + story.decisions.slice().reverse().map((d) => `<div class="card"><span class="tag">${d.action}${d.action === "revise" ? "/" + d.revision_scope : ""}</span>
-      <span class="role">turn ${d.turn}</span><br><i>${esc(d.user_input)}</i><br>${esc(d.rationale)}
+      + story.decisions.slice().reverse().map((d) => `<div class="card"><span class="tag">${esc(d.action)}${d.action === "revise" ? "/" + esc(d.revision_scope) : ""}${d.mode && d.mode !== "reader" ? " · " + esc(d.mode) + (d.target ? ": " + esc(d.target) : "") : ""}</span>
+      <span class="role">turn ${esc(d.turn)}</span><br><i>${esc(d.user_input)}</i><br>${esc(d.rationale)}
       ${d.overridden_by_policy ? `<div class="role">Policy: ${esc(d.overridden_by_policy)}</div>` : ""}
+      ${d.state_changes ? `<div class="role">State changes: ${esc(d.state_changes.accepted)} accepted, ${esc(d.state_changes.rejected)} rejected by the validator${d.calls != null ? ` · ${esc(d.calls)} model calls` : ""}</div>` : ""}
       ${(d.trace || []).length ? `<div class="steps">${steps(d)}</div>` : ""}</div>`).join("");
+  },
+  timeline() {
+    // Built from what the player already saw: inputs, actions, scene openings. No plans, no hidden state.
+    const t = timelineData;
+    if (!t || t.story_id !== story.id || t.version !== story.version) { fetchTimeline(); return "<p>Loading the timeline...</p>"; }
+    if (t.error) return `<p>Could not load the timeline. ${esc(t.error)}</p>`;
+    const kind = (e) => e.mode === "character" ? `talk with ${e.target}` : e.mode === "director" ? `director: ${e.target}` : e.action;
+    return `<p class="lock">Every saved turn is a restore point. Branch from any of them: the original stays exactly as it is.</p>`
+      + `<h4>Branches</h4>` + t.branches.map((s) => `<div class="card ${s.id === story.id ? "current" : ""}">
+          <b>${esc(s.branch_label || (s.branch_id === "main" ? "Main story" : s.branch_id))}</b>
+          <span class="role">turn ${esc(s.turn)} · ${esc(s.status)}</span>
+          ${s.id === story.id ? `<span class="tag">open</span>` : `<div class="row-actions"><button type="button" data-open="${esc(s.id)}">Switch to this branch</button></div>`}</div>`).join("")
+      + `<h4>Saved versions</h4>` + t.timeline.slice().reverse().map((e) => `<div class="card ${e.current ? "current" : ""}">
+          <span class="tag">v${esc(e.version)}</span><span class="role">turn ${esc(e.turn)} · ${esc(kind(e))}</span>
+          ${e.input ? `<br><i>${esc(e.input)}</i>` : ""}${e.question ? `<br><span class="role">Asked: ${esc(e.question)}</span>` : ""}
+          ${e.excerpt ? `<br><span class="role">${esc(e.excerpt)}...</span>` : ""}
+          <div class="row-actions"><button type="button" data-fork="${esc(e.version)}">Branch from here</button></div></div>`).join("")
+      + `<h4>Export</h4><div class="row-actions">
+          <a class="btn" href="${storyUrl("/export?kind=transcript")}" download>Download transcript</a>
+          ${appConfig.save_export ? `<a class="btn" href="${storyUrl("/export?kind=save")}" download title="The complete save file, for import. It holds every secret and the plans ahead.">Download save file (spoilers)</a>` : ""}
+        </div>`;
+  },
+  developer() {
+    // Developer mode: only offered when the server has STORY_DEBUG_VIEW on. Contains secrets and hidden plot.
+    const d = devData;
+    if (!d || d.story_id !== story.id || d.version !== story.version) { fetchDeveloper(); return "<p>Loading the developer view...</p>"; }
+    if (d.needToken) return `<p class="lock">The developer view needs its token (STORY_DEBUG_TOKEN on the server).</p>
+      <form class="row" id="dev-token-form"><input type="password" id="dev-token" autocomplete="off" placeholder="Developer token"><button>Open</button></form>`;
+    if (d.error) return `<p>Could not load the developer view. ${esc(d.error)}</p>`;
+    const failed = d.recent.filter((r) => r.commit_status !== "committed" && r.commit_status !== "duplicate");
+    const call = (c) => `<div class="step"><span class="mark" style="color:${AGENTS[c.agent] ? `var(--${c.agent})` : "var(--muted)"}">&#9679;</span>
+      <div><b>${esc(AGENTS[c.agent] || c.agent)}</b> <span class="mono">${esc(c.model || "-")} · ${esc(c.duration_ms)} ms
+      · tokens ${esc(c.input_tokens ?? "-")}/${esc(c.output_tokens ?? "-")} · chars ${esc(c.prompt_chars)}/${esc(c.output_chars)}
+      ${c.attempts > 1 ? ` · ${esc(c.attempts)} attempts` : ""}${c.cached ? " · cached" : ""}${c.fallback ? ` · fallback ${esc(c.fallback)}` : ""}</span>
+      ${c.error ? `<span class="warn"> ${esc(c.error)}</span>` : ""}</div></div>`;
+    const ev = (e) => `<div class="mono">${esc(e.type)} ${esc(e.actor_id)}${e.target_id ? " → " + esc(e.target_id) : ""}${e.item_id ? " [" + esc(e.item_id) + "]" : ""}${e.value ? ": " + esc(e.value) : ""}${e.visibility === "offscreen" ? " (offscreen)" : ""}</div>`;
+    const turn = (t) => {
+      const tot = t.totals || {};
+      const v = t.validation || {rejected: [], repaired: []};
+      return `<div class="card"><span class="tag">v${esc(t.version)}</span><b>${esc(t.action)}</b>
+        <span class="role">${esc(t.mode)}${t.target ? ": " + esc(t.target) : ""} · ${esc(tot.strategy || "-")} · ${esc(tot.calls ?? "-")} calls
+        · ${esc(tot.duration_ms ?? "-")} ms · tokens ${esc(tot.input_tokens ?? "-")}/${esc(tot.output_tokens ?? "-")}${tot.cache_hits ? ` · ${esc(tot.cache_hits)} cached` : ""}${tot.retries ? ` · ${esc(tot.retries)} retries` : ""}</span>
+        <br><i>${esc(t.input)}</i>
+        ${t.calls.length ? `<h4>Call chain</h4>${t.calls.map(call).join("")}` : ""}
+        ${t.notes.length ? `<div class="mono">${t.notes.map(esc).join("<br>")}</div>` : ""}
+        <h4>State changes (${esc(t.events.length)} events${v.degraded ? ", degraded" : ""})</h4>${t.events.map(ev).join("") || "<div class=\"mono\">none</div>"}
+        ${v.rejected.length ? `<h4>Rejected by the validator</h4>${v.rejected.map((r) => `<div class="mono warn">${esc(r.type)}: ${esc(r.reason)}${r.summary ? " (" + esc(r.summary) + ")" : ""}</div>`).join("")}` : ""}
+        ${v.repaired.length ? `<div class="mono">Repaired by a rewrite: ${esc(v.repaired.length)}</div>` : ""}</div>`;
+    };
+    return `<p class="lock warn">Developer view: shows secrets and hidden plot. Never show it to players.</p>`
+      + (failed.length ? `<h4>Failed or cancelled turns (this server run)</h4>` + failed.map((r) => `<div class="mono warn">turn ${esc(r.turn)}: ${esc(r.commit_status)} after ${esc(r.calls)} call(s), ${esc(r.duration_ms)} ms${r.errors.length ? " · " + r.errors.map(esc).join(", ") : ""}</div>`).join("") : "")
+      + `<h4>Saved versions, newest first</h4>` + (d.turns.map(turn).join("") || "<p>No turns yet.</p>");
   },
 };
 
+async function fetchTimeline() {
+  if (timelineLoading || !story) return;
+  timelineLoading = true;
+  const id = story.id, version = story.version;
+  try {
+    const [t, branches] = await Promise.all([fetch(storyUrl("/timeline")), fetch(storyUrl("/branches"))]);
+    if (!t.ok || !branches.ok) throw new Error(errorText(await (t.ok ? branches : t).json().catch(() => ({})), t.ok ? branches : t));
+    timelineData = {...(await t.json()), branches: await branches.json(), story_id: id, version};
+  } catch (e) { timelineData = {error: e.message, story_id: id, version, timeline: [], branches: []}; }
+  finally { timelineLoading = false; if (tab === "timeline" && story && story.id === id) renderTabs(); }
+}
+
+async function fetchDeveloper() {
+  if (devLoading || !story) return;
+  devLoading = true;
+  const id = story.id, version = story.version;
+  let token = ""; try { token = sessionStorage.getItem("devToken") || ""; } catch (e) { /* storage blocked */ }
+  try {
+    const res = await fetch(storyUrl("/developer"), {headers: token ? {"X-Debug-Token": token} : {}});
+    if (res.status === 401) devData = {needToken: true, story_id: id, version};
+    else if (!res.ok) throw new Error(errorText(await res.json().catch(() => ({})), res));
+    else devData = {...(await res.json()), story_id: id, version};
+  } catch (e) { devData = {error: e.message, story_id: id, version}; }
+  finally { devLoading = false; if (tab === "developer" && story && story.id === id) renderTabs(); }
+}
+
+async function forkFrom(version) {
+  if (busy || !story) return;
+  const label = prompt(`Name the new branch (it starts from version ${version}; the original stays as it is):`, "");
+  if (label === null) return;
+  const res = await fetch(storyUrl("/branches"), {method: "POST", headers: {"Content-Type": "application/json"},
+                                                  body: JSON.stringify({version, label: label.trim().slice(0, 80)})});
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) { setStatus("", errorText(body, res)); return; }
+  story = body.story; timelineData = null; mode = "reader";
+  renderAll({notes: [`You are now on the new branch "${story.branch.label}". The original is unchanged.`]});
+}
+
 function renderTabs() {
-  $("#tabs").innerHTML = Object.keys(TABS).map((t) => `<button data-tab="${t}" class="${t === tab ? "active" : ""}">${t[0].toUpperCase() + t.slice(1)}</button>`).join("");
+  const names = Object.keys(TABS).filter((t) => t !== "developer" || appConfig.developer);
+  if (!names.includes(tab)) tab = "world";
+  $("#tabs").innerHTML = names.map((t) => `<button data-tab="${esc(t)}" class="${t === tab ? "active" : ""}">${esc(t[0].toUpperCase() + t.slice(1))}</button>`).join("");
   $("#tab-body").innerHTML = TABS[tab]();
   const sec = $("#secrets"); if (sec) sec.onchange = () => { showSecrets = sec.checked; renderTabs(); };
+  const tok = $("#dev-token-form");
+  if (tok) tok.onsubmit = (e) => {
+    e.preventDefault();
+    try { sessionStorage.setItem("devToken", $("#dev-token").value.trim()); } catch (err) { /* storage blocked */ }
+    devData = null; renderTabs();
+  };
 }
 
 function renderAll(result) {
@@ -420,14 +667,17 @@ function renderAll(result) {
 }
 
 // ---------------------------------------------------------------- actions
-function send(text) {
+function send(text, as = mode) {
   text = text.trim();
   if (!text || busy || !story) return;
+  const body = {input: text, request_id: newRequestId(), expected_version: story.version};
+  let echo = text;
+  if (as === "character") { body.mode = "character"; body.target = $("#talk-to").value; echo = `To ${body.target}: ${text}`; }
+  else if (as === "director") { body.mode = "director"; body.command = $("#direct-cmd").value; echo = `Director (${body.command}): ${text}`; }
   $("#input").value = "";
   $("#choices").innerHTML = "";
-  const p = document.createElement("p"); p.className = "you"; p.textContent = text; $("#storytext").appendChild(p);
-  scrollDown();
-  run(`/api/stories/${story.id}/turns`, {input: text});
+  echoInput(echo);
+  run(storyUrl("/turns"), body, echo);
 }
 
 async function begin() {
@@ -441,9 +691,10 @@ async function begin() {
 }
 
 async function load(id) {
-  const res = await fetch(`/api/stories/${id}`);
+  if (busy) return false;
+  const res = await fetch(`/api/stories/${encodeURIComponent(id)}`);
   if (!res.ok) return false;
-  story = await res.json(); renderAll(); return true;
+  story = await res.json(); timelineData = null; devData = null; renderAll(); return true;
 }
 
 async function showStart() {
@@ -453,19 +704,28 @@ async function showStart() {
   $("#saved").classList.toggle("hidden", !saves.length);
   $("#saved-list").innerHTML = saves.slice(0, 8).map((s) => `<div class="saved-row">
     <button class="saved-item" data-id="${esc(s.id)}">
-      <span>${esc(s.title)}</span><span>${s.status === "concluded" ? "finished" : "turn " + s.turn}</span></button>
+      <span>${esc(s.title)}${s.branch_id && s.branch_id !== "main" ? ` · ${esc(s.branch_label || s.branch_id)}` : ""}</span><span>${s.status === "concluded" ? "finished" : "turn " + esc(s.turn)}</span></button>
     <button class="saved-delete" data-delete="${esc(s.id)}" data-title="${esc(s.title)}" aria-label="Delete ${esc(s.title)}">Delete</button>
   </div>`).join("");
 }
 
 async function deleteStory(id, title) {
   if (!confirm(`Delete "${title}"? This cannot be undone.`)) return;
-  const res = await fetch(`/api/stories/${id}`, {method: "DELETE"});
+  const res = await fetch(`/api/stories/${encodeURIComponent(id)}`, {method: "DELETE"});
   if (!res.ok && res.status !== 404) {
     const err = await res.json().catch(() => ({}));
     alert(err.detail || "Could not delete the story.");
   }
   showStart();
+}
+
+async function importSave(file) {
+  if (!file || busy) return;
+  const res = await fetch("/api/stories/import", {method: "POST", headers: {"Content-Type": "application/json"}, body: await file.text()});
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) { alert("Could not import the file: " + errorText(body, res)); return; }
+  story = body.story; timelineData = null; devData = null; mode = "reader";
+  renderAll({notes: ["Imported as a new story. Your other stories are unchanged."]});
 }
 
 $("#examples").innerHTML = EXAMPLES.map((e) => `<button class="chip" type="button">${esc(e)}</button>`).join("");
@@ -486,6 +746,16 @@ document.addEventListener("click", (e) => {
 }, true);
 sound.init();
 $("#form").onsubmit = (e) => { e.preventDefault(); send($("#input").value); };
+$("#btn-cancel").onclick = cancelTurn;
+$("#status").onclick = (e) => { if (e.target.id === "btn-retry") retryLast(); };
+$("#modes").onclick = (e) => { const b = e.target.closest("[data-mode]"); if (b && !busy) { mode = b.dataset.mode; renderModes(); $("#input").focus(); } };
+$("#direct-cmd").onchange = renderModes;
+$("#talk-to").onchange = renderModes;
+$("#import-file").onchange = (e) => { const f = e.target.files[0]; e.target.value = ""; importSave(f); };
+$("#tab-body").addEventListener("click", (e) => {
+  const fork = e.target.closest("[data-fork]"); if (fork) { forkFrom(Number(fork.dataset.fork)); return; }
+  const open = e.target.closest("[data-open]"); if (open) load(open.dataset.open);
+});
 $("#tabs").onclick = (e) => { const b = e.target.closest("[data-tab]"); if (b) { tab = b.dataset.tab; renderTabs(); } };
 document.querySelectorAll(".tools button").forEach((b) => b.onclick = () => {
   if (b.dataset.send) send(b.dataset.send);
@@ -508,7 +778,9 @@ const servedByServer = location.protocol === "http:" || location.protocol === "h
 if (!servedByServer) showOffline(true);
 
 fetch("/api/config").then((r) => r.json()).then((c) => {
+  appConfig = c;
   $("#model").textContent = c.provider === "mock" ? "offline mock (no API key)" : `${c.provider} · ${c.model}`;
+  if (story) renderTabs();  // the developer tab appears only when the server offers it
 }).catch(() => { if (servedByServer) showOffline(false); });
 (async () => {
   try { const id = location.hash.slice(1); if (!(id && await load(id))) await showStart(); }

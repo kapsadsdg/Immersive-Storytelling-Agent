@@ -29,7 +29,7 @@ class IntentInterpreter:
             )
         offered = "\n".join(f"- {c}" for c in story.choices) or "(none)"
         prompt = (
-            f"{render_story_context(story, segments=1)}\n\n"
+            f"{render_story_context(story, segments=1, query=player_input, role=self.role)}\n\n"
             f"=== PACING REPORT ===\n{pacing.render()}\n\n"
             f"=== CHOICES THAT WERE SUGGESTED TO THE PLAYER ===\n{offered}\n\n"
             f"{pending}"

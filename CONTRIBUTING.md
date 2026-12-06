@@ -21,11 +21,12 @@ python -m story_agent.web --provider mock
 ## Before you open a pull request
 
 ```bash
-python -m pyflakes story_agent tests
+python -m pyflakes story_agent tests evaluations
 python -m pytest -q
+python -m evaluations.run_eval --no-save
 ```
 
-Both run in CI on Windows and Ubuntu, with Python 3.10 and 3.12. Tests never call a real model, and they must not need network access or credentials.
+All three run in CI on Windows and Ubuntu, with Python 3.10 and 3.12. Tests never call a real model, and they must not need network access or credentials.
 
 ## Where things live
 

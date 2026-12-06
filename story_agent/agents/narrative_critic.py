@@ -22,7 +22,7 @@ class NarrativeCritic:
     def review(self, story: Story, *, draft: str, plan: ScenePlan, mode: str, player_action: str,
                reason: str) -> CriticReport:
         prompt = (
-            f"{render_story_context(story, segments=1)}\n\n"
+            f"{render_story_context(story, segments=1, query=player_action, role=self.role)}\n\n"
             f"=== SCENE PLAN ===\n{render_scene_plan(plan)}\n\n"
             f"PLAYER ACTION: {player_action.strip() or '(none)'}\n"
             f"SEGMENT TYPE: {mode}\n"

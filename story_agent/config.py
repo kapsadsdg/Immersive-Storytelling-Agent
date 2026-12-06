@@ -96,12 +96,36 @@ class Settings:
     anthropic_model: str = "claude-opus-5-5"
     anthropic_refusal_fallback: bool = True
     anthropic_base_url: str | None = None
+    anthropic_prompt_cache: bool = False  # mark the stable prompt prefix for provider prompt caching
     openai_model: str = "gpt-4.1"
     openai_base_url: str | None = None
     efforts: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_EFFORTS))
     self_correction: bool = True
     save_dir: Path = Path("saves")
     story_language: str = "English"
+    # Developer view: full story records (secrets, hidden plot) over /debug and in the CLI. Off by default.
+    debug_view: bool = False
+    # Story store: "json" (one file per story in save_dir) or "sqlite" (one database file).
+    storage_backend: str = "json"
+    sqlite_path: Path = Path("saves/stories.db")
+    # Stage 3: model routing, strategies and cost control.
+    model_routes: Path | None = None  # JSON routing file; None = one provider for every agent
+    strategy: str = "balanced"  # fast | balanced | cinematic | auto
+    response_cache: bool = True  # reuse answers when a failed turn is retried (in memory, same story version)
+    max_parallel_calls: int = 3  # independent Character Agent calls run at the same time
+    parallel_timeout_s: float = 180.0
+    turn_max_calls: int = 0  # 0 = the strategy's own limit
+    turn_max_tokens: int = 0  # 0 = no token limit per turn
+    # Stage 4: the world behind the scenes.
+    world_sim: bool = True  # NPCs follow plans, move, meet and change mood between the player's scenes
+    npc_plan_calls: int = 1  # at most this many Character Agent planning calls per turn (0 = rules only)
+    keep_rewritten: bool = True  # a retcon keeps the original scene as a branch of its own (stage 5)
+    # Stage 6. The full save file (secrets and plans included) can be downloaded from the web page; turn this
+    # off on a shared server. The player-safe transcript export is always available.
+    save_export: bool = True
+    # Optional shared secret for the developer endpoints (STORY_DEBUG_VIEW): when set, they also require the
+    # X-Debug-Token header. Kept out of repr() like the API keys.
+    debug_token: str = field(default="", repr=False)
     # Credentials are kept out of repr() so they never end up in logs or tracebacks.
     anthropic_api_key: str | None = field(default=None, repr=False)
     openai_api_key: str | None = field(default=None, repr=False)
@@ -111,6 +135,8 @@ class Settings:
 
     @property
     def model_label(self) -> str:
+        if self.model_routes is not None:
+            return f"routed ({self.model_routes.name})"
         if self.provider == "anthropic":
             return self.anthropic_model
         if self.provider == "openai":
@@ -151,6 +177,10 @@ class Settings:
                 )
         if self.provider == "openai" and self.openai_base_url:
             notes.append(f"OpenAI-compatible endpoint: {self.openai_base_url}")
+        if self.debug_view:
+            notes.append("STORY_DEBUG_VIEW is on: the developer view shows secrets and hidden plot. "
+                         + ("Its endpoints need the X-Debug-Token header." if self.debug_token
+                            else "Keep the server on 127.0.0.1, or set STORY_DEBUG_TOKEN."))
         return notes
 
     @classmethod
@@ -203,11 +233,33 @@ class Settings:
         save_dir = Path(_env("SAVE_DIR", "saves"))
         if not save_dir.is_absolute():
             save_dir = PROJECT_ROOT / save_dir
+        storage_backend = _env("STORAGE_BACKEND", "json").lower()
+        if storage_backend not in {"json", "sqlite"}:
+            raise ValueError("STORAGE_BACKEND must be json or sqlite")
+        sqlite_path = Path(_env("SQLITE_PATH", str(save_dir / "stories.db")))
+        if not sqlite_path.is_absolute():
+            sqlite_path = PROJECT_ROOT / sqlite_path
+        routes = _env("MODEL_ROUTES")
+        model_routes = Path(routes) if routes else None
+        if model_routes is not None and not model_routes.is_absolute():
+            model_routes = PROJECT_ROOT / model_routes
+        strategy = _env("STORY_STRATEGY", "balanced").lower()
+        if strategy not in {"fast", "balanced", "cinematic", "auto"}:
+            raise ValueError("STORY_STRATEGY must be fast, balanced, cinematic or auto")
+        try:
+            max_parallel = max(1, int(_env("MAX_PARALLEL_CALLS", "3")))
+            parallel_timeout = max(1.0, float(_env("PARALLEL_TIMEOUT_S", "180")))
+            turn_max_calls = max(0, int(_env("TURN_MAX_CALLS", "0")))
+            turn_max_tokens = max(0, int(_env("TURN_MAX_TOKENS", "0")))
+            npc_plan_calls = max(0, min(3, int(_env("NPC_PLAN_CALLS", "1"))))
+        except ValueError as exc:
+            raise ValueError(f"Invalid number in the cost settings: {exc}") from exc
 
         return cls(
             provider=provider,
             anthropic_model=_env("ANTHROPIC_MODEL", "claude-opus-5-5"),
             anthropic_refusal_fallback=_env_bool("ANTHROPIC_REFUSAL_FALLBACK", True),
+            anthropic_prompt_cache=_env_bool("ANTHROPIC_PROMPT_CACHE", False),
             anthropic_base_url=_env("ANTHROPIC_BASE_URL") or None,
             openai_model=_env("OPENAI_MODEL", "gpt-4.1"),
             openai_base_url=_env("OPENAI_BASE_URL") or None,
@@ -215,6 +267,21 @@ class Settings:
             self_correction=_env_bool("SELF_CORRECTION", True),
             save_dir=save_dir,
             story_language=_env("STORY_LANGUAGE", "English"),
+            debug_view=_env_bool("STORY_DEBUG_VIEW", False),
+            storage_backend=storage_backend,
+            sqlite_path=sqlite_path,
+            model_routes=model_routes,
+            strategy=strategy,
+            response_cache=_env_bool("RESPONSE_CACHE", True),
+            max_parallel_calls=max_parallel,
+            parallel_timeout_s=parallel_timeout,
+            turn_max_calls=turn_max_calls,
+            turn_max_tokens=turn_max_tokens,
+            world_sim=_env_bool("WORLD_SIM", True),
+            npc_plan_calls=npc_plan_calls,
+            keep_rewritten=_env_bool("KEEP_REWRITTEN_SCENES", True),
+            save_export=_env_bool("STORY_SAVE_EXPORT", True),
+            debug_token=_env("STORY_DEBUG_TOKEN"),
             anthropic_api_key=anthropic_key,
             openai_api_key=openai_key,
             env_file=path if path.exists() else None,

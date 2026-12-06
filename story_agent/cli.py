@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import shutil
 import sys
+from pathlib import Path
 
 from rich.console import Console
 from rich.markup import escape
@@ -13,13 +15,25 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from . import modes
+from .branching import (
+    MAX_IMPORT_BYTES,
+    BranchError,
+    SaveImportError,
+    create_branch,
+    import_save,
+    lineage,
+    timeline,
+)
 from .config import AGENT_LABELS, Settings
 from .context import render_events, render_outline, render_world
 from .engine import EngineEvent, StoryEngine, TurnResult
 from .llm import LLMError, create_llm
 from .models import Story
 from .scheduler import END_REQUEST
-from .storage import JSONStorage
+from .storage import StorageBackend, create_storage
+from .telemetry import recent_turns
+from .views import developer_view, player_view, save_export, transcript_export
 
 HELP = """\
 Type what you do or say, or a number to pick a suggested choice.
@@ -28,10 +42,22 @@ or "from now on, make the story more of a romance".
 
 Commands:
   /world          fixed world settings        /state     current state
-  /cast [all]     characters (all = secrets)  /outline   plot outline
+  /cast [all]     characters (all = secrets*) /outline   plot so far
   /events         key event record            /log       decisions, agents run
   /revise <text>  ask for a revision          /end       ask the story to conclude
+  /timeline       committed versions          /branches  branches of this story
+  /fork <version> [label]  start a new branch from a committed version and switch to it
+  /switch <id>    continue another branch (story id or branch id)
+  /say <name>: <words>     character mode: talk with one character in the scene (/say lists who)
+  /direct <style|pacing|scene|plot> <text>   director mode, outside the story:
+                  style "terse, present tense" | pacing slower|steady|faster|normal
+                  scene "a storm breaks"  (played now)  | plot "the Warden is a ghost" (re-plan)
+  /export [transcript|save]  write the story to the exports folder (save = full file, spoilers)
+  /import <file>  import a save file as a new story and switch to it
+  /dev            developer view: calls, latency, tokens, errors (STORY_DEBUG_VIEW only)
   /save           save now (auto-saved)       /quit      leave (progress is saved)
+
+* Secrets and future plot are shown only with STORY_DEBUG_VIEW=true (developers).
 """
 
 AGENT_COLORS = {
@@ -161,7 +187,7 @@ class StreamPrinter:
 
 
 class StoryCLI:
-    def __init__(self, engine: StoryEngine, storage: JSONStorage, console: Console):
+    def __init__(self, engine: StoryEngine, storage: StorageBackend, console: Console):
         self.engine = engine
         self.storage = storage
         self.console = console
@@ -185,15 +211,39 @@ class StoryCLI:
     def show_world(self, story: Story) -> None:
         self.console.print(Panel(escape(render_world(story.world)), title="World (fixed)", border_style="magenta"))
 
+    @property
+    def debug(self) -> bool:
+        return self.engine.settings.debug_view
+
     def show_cast(self, story: Story, secrets: bool) -> None:
+        """The player sees who the cast are; motivations and secrets only in developer view."""
+        if secrets and not self.debug:
+            self.console.print("[dim]Secrets stay hidden. Set STORY_DEBUG_VIEW=true to see them (developers only).[/]")
+            secrets = False
+        full = self.debug
+        cols = ("Name", "Role", "Description") + (("Motivation",) if full else ()) + (("Secret",) if secrets else ())
         table = Table(title="Cast", show_lines=True)
-        for col in ("Name", "Role", "Description", "Motivation") + (("Secret",) if secrets else ()):
+        for col in cols:
             table.add_column(col)
         p = story.protagonist
-        table.add_row(p.name, "protagonist (you)", p.description, p.motivation, *([p.secret] if secrets else []))
+        table.add_row(p.name, "protagonist (you)", p.description, *([p.motivation] if full else []),
+                      *([p.secret] if secrets else []))
         for c in story.characters:
-            table.add_row(c.name, c.role, c.description, c.motivation, *([c.secret] if secrets else []))
+            table.add_row(c.name, c.role, c.description, *([c.motivation] if full else []),
+                          *([c.secret] if secrets else []))
         self.console.print(table)
+
+    def show_outline(self, story: Story) -> None:
+        """Completed beats and the current beat's title; future beats only in developer view."""
+        if self.debug:
+            self.console.print(Panel(escape(render_outline(story.outline)), title="Plot outline (developer view)"))
+            return
+        view = player_view(story)["outline"]
+        lines = [f"[x] {b['title']} - {b['description']}" if b["status"] == "done" else f"[>] {b['title']}"
+                 for b in view["beats"]]
+        if view["upcoming_beats"]:
+            lines.append(f"... {view['upcoming_beats']} more beat(s) ahead, hidden until you reach them.")
+        self.console.print(Panel(escape("\n".join(lines) or "(nothing yet)"), title="Plot outline"))
 
     def show_state(self, story: Story) -> None:
         s = story.state
@@ -218,9 +268,136 @@ class StoryCLI:
         for d in story.decisions[-12:]:
             why = d.rationale + (f" [{d.overridden_by_policy}]" if d.overridden_by_policy else "")
             ran = ", ".join(dict.fromkeys(AGENT_LABELS.get(s.agent, s.agent) for s in d.trace if s.ran)) or "-"
-            action = d.action + (f"/{d.revision_scope}" if d.action == "revise" else "")
+            action = d.action + (f"/{d.revision_scope}" if d.action == "revise" else "") \
+                + (f" ({d.mode}{': ' + d.target if d.target else ''})" if d.mode != "reader" else "")
             table.add_row(str(d.turn), escape(d.user_input[:40]), action, escape(why), escape(ran))
         self.console.print(table)
+
+    def show_timeline(self, story: Story) -> None:
+        table = Table(title=f"Timeline of branch {story.branch_id}" + (f" ({story.branch_label})"
+                                                                         if story.branch_label else ""))
+        for col in ("Version", "Turn", "Action", "Your input", "Scene"):
+            table.add_column(col)
+        for entry in timeline(story, excerpt=60):
+            mark = " *" if entry["current"] else ""
+            action = entry["action"] + (f" ({entry['mode']})" if entry["mode"] not in ("", "reader") else "")
+            table.add_row(f"{entry['version']}{mark}", str(entry["turn"]), escape(action),
+                          escape(entry["input"][:40]), escape(entry["excerpt"]))
+        self.console.print(table)
+        self.console.print("[dim]/fork <version> [label] starts a new branch from any version listed here.[/]")
+
+    def show_branches(self, story: Story) -> None:
+        table = Table(title="Branches of this story")
+        for col in ("Story id", "Branch", "Label", "From", "Turn", "Status"):
+            table.add_column(col)
+        for s in lineage(self.storage, story):
+            origin = f"{s.parent_branch_id} @ {s.fork_turn_id}" if s.parent_branch_id else "-"
+            current = " *" if s.id == story.id else ""
+            table.add_row(s.id + current, s.branch_id, escape(s.branch_label or "-"), origin, str(s.turn), s.status)
+        self.console.print(table)
+
+    def fork(self, story: Story, arg: str) -> Story:
+        version, _, label = arg.strip().partition(" ")
+        if not version.isdigit():
+            self.console.print("[red]Usage: /fork <version> [label][/] (see /timeline)")
+            return story
+        try:
+            branch = create_branch(self.storage, story, int(version), label=label)
+        except BranchError as exc:
+            self.console.print(f"[red]{escape(str(exc))}[/]")
+            return story
+        self.console.print(f"[dim]New branch {branch.branch_id} ({escape(branch.branch_label)}), story id "
+                           f"{branch.id}. The original branch is unchanged.[/]")
+        return self.resume(branch)
+
+    def switch(self, story: Story, arg: str) -> Story:
+        key = arg.strip()
+        match = next((s for s in lineage(self.storage, story) if key in (s.id, s.branch_id)), None)
+        if match is None:
+            self.console.print("[red]No such branch of this story.[/] /branches lists them.")
+            return story
+        return self.resume(self.storage.load(match.id))
+
+    # ------------------------------------------------------------------ stage 6: modes, export, developer view
+
+    def say(self, story: Story, arg: str) -> None:
+        name, sep, words = arg.partition(":")
+        targets = modes.talk_targets(story)
+        if not sep or not words.strip():
+            here = ", ".join(targets) or "no one"
+            self.console.print(f"[dim]You can talk with: {escape(here)}. Usage: /say <name>: <words>[/]")
+            return
+        self.take_turn(story, words.strip(), mode="character", target=name.strip())
+
+    def direct(self, story: Story, arg: str) -> None:
+        command, _, text = arg.strip().partition(" ")
+        text = text.strip().strip('"').strip()
+        if command not in modes.DIRECTOR_COMMANDS or (not text and command in ("scene", "plot")):
+            self.console.print("[red]Usage: /direct <style|pacing|scene|plot> <text>[/]")
+            return
+        self.take_turn(story, text or "clear", mode="director", command=command)  # no text: back to the default
+
+    def export(self, story: Story, arg: str) -> None:
+        kind = arg.strip() or "transcript"
+        if kind not in ("transcript", "save"):
+            self.console.print("[red]Usage: /export [transcript|save][/]")
+            return
+        if kind == "save" and not self.engine.settings.save_export:
+            self.console.print("[red]Exporting save files is turned off (STORY_SAVE_EXPORT).[/]")
+            return
+        folder = Path(self.engine.settings.save_dir) / "exports"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"story-{story.id}-v{story.version}-{kind}.json"  # the id is checked by the store
+        body = save_export(story) if kind == "save" else transcript_export(story)
+        path.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
+        warning = " It holds every secret and the plans ahead: do not share it with players." if kind == "save" else ""
+        self.console.print(f"[dim]Exported to {escape(str(path))}.{warning}[/]")
+
+    def import_file(self, story: Story, arg: str) -> Story:
+        path = Path(arg.strip().strip('"'))
+        try:
+            if path.stat().st_size > MAX_IMPORT_BYTES:
+                raise SaveImportError("The file is too large to be a save file.")
+            imported = import_save(path.read_bytes())
+        except OSError as exc:
+            self.console.print(f"[red]Cannot read {escape(str(path))}: {escape(exc.strerror or str(exc))}[/]")
+            return story
+        except SaveImportError as exc:
+            self.console.print(f"[red]{escape(str(exc))}[/]")
+            return story
+        self.storage.save(imported, expected_version=0)
+        self.console.print(f"[dim]Imported as a new story, id {imported.id}. Your other stories are unchanged.[/]")
+        return self.resume(imported)
+
+    def show_developer(self, story: Story) -> None:
+        if not self.debug:
+            self.console.print("[dim]The developer view needs STORY_DEBUG_VIEW=true.[/]")
+            return
+        view = developer_view(story, recent_turns(story.id), limit=10)
+        table = Table(title="Developer view: committed versions (newest first)")
+        for col in ("Ver", "Action", "Calls", "ms", "Tokens in/out", "Events", "Rejected", "Errors"):
+            table.add_column(col)
+        for t in view["turns"]:
+            totals = t["totals"] or {}
+            errors = [c["error"] for c in t["calls"] if c["error"]]
+            rejected = len((t["validation"] or {}).get("rejected", []))
+            tokens = f"{totals.get('input_tokens') or '-'}/{totals.get('output_tokens') or '-'}"
+            table.add_row(str(t["version"]), escape(f"{t['action']} ({t['mode']})"), str(totals.get("calls", "-")),
+                          str(totals.get("duration_ms", "-")), tokens, str(len(t["events"])), str(rejected),
+                          escape(", ".join(errors) or "-"))
+        self.console.print(table)
+        failed = [r for r in view["recent"] if r["commit_status"] not in ("committed", "duplicate")]
+        for r in failed[:5]:
+            self.console.print(f"[yellow]Turn {r['turn']} {escape(r['commit_status'])} after {r['calls']} call(s), "
+                               f"{r['duration_ms']} ms[/]")
+
+    def resume(self, story: Story) -> Story:
+        if story.segments:
+            self.console.print(Panel(prose_text(story.segments[-1].text), title=escape(story.world.title)))
+        if story.pending_question:
+            self.console.print(Panel(escape(story.pending_question), title="The storyteller asks"))
+        self.show_turn(TurnResult(action="resume", text="", choices=story.choices, status=story.status))
+        return story
 
     # ------------------------------------------------------------------ flow
 
@@ -243,15 +420,12 @@ class StoryCLI:
             return None
         self.console.print("[bold]Unfinished stories:[/]")
         for i, s in enumerate(saves[:9], 1):
-            self.console.print(f"  [cyan]{i}.[/] {escape(s.title)} [dim](turn {s.turn}, {escape(s.theme[:40])})[/]")
+            branch = f", branch {escape(s.branch_label or s.branch_id)}" if s.branch_id != "main" else ""
+            self.console.print(f"  [cyan]{i}.[/] {escape(s.title)} [dim](turn {s.turn}{branch}, "
+                               f"{escape(s.theme[:40])})[/]")
         answer = self.console.input("Pick a number to continue, or press Enter for a new story: ").strip()
         if answer.isdigit() and 1 <= int(answer) <= min(9, len(saves)):
-            story = self.storage.load(saves[int(answer) - 1].id)
-            self.console.print(Panel(prose_text(story.segments[-1].text), title=escape(story.world.title)))
-            if story.pending_question:
-                self.console.print(Panel(escape(story.pending_question), title="The storyteller asks"))
-            self.show_turn(TurnResult(action="resume", text="", choices=story.choices, status=story.status))
-            return story
+            return self.resume(self.storage.load(saves[int(answer) - 1].id))
         return None
 
     def run(self, theme: str | None = None, story_id: str | None = None) -> None:
@@ -284,7 +458,7 @@ class StoryCLI:
                 elif cmd == "/state":
                     self.show_state(story)
                 elif cmd == "/outline":
-                    self.console.print(Panel(escape(render_outline(story.outline)), title="Plot outline"))
+                    self.show_outline(story)
                 elif cmd == "/events":
                     self.console.print(Panel(escape(render_events(story.events, limit=50)), title="Key events"))
                 elif cmd == "/log":
@@ -296,6 +470,24 @@ class StoryCLI:
                     self.take_turn(story, f"Please revise the story: {arg.strip()}")
                 elif cmd == "/end":
                     self.take_turn(story, END_REQUEST)
+                elif cmd == "/timeline":
+                    self.show_timeline(story)
+                elif cmd == "/branches":
+                    self.show_branches(story)
+                elif cmd == "/fork":
+                    story = self.fork(story, arg)
+                elif cmd == "/switch" and arg.strip():
+                    story = self.switch(story, arg)
+                elif cmd in ("/say", "/talk"):
+                    self.say(story, arg)
+                elif cmd == "/direct":
+                    self.direct(story, arg)
+                elif cmd == "/export":
+                    self.export(story, arg)
+                elif cmd == "/import" and arg.strip():
+                    story = self.import_file(story, arg)
+                elif cmd == "/dev":
+                    self.show_developer(story)
                 else:
                     self.console.print("[red]Unknown command.[/] /help lists them.")
                 continue
@@ -303,12 +495,18 @@ class StoryCLI:
                 raw = story.choices[int(raw) - 1]
                 self.console.print(f"[dim]> {escape(raw)}[/]")
             self.take_turn(story, raw)
-        self.console.print(f"[dim]The full story is saved in {self.storage.directory / (story.id + '.json')}[/]")
+        where = getattr(self.storage, "directory", None)
+        place = where / f"{story.id}.json" if where is not None else getattr(self.storage, "path", "the database")
+        self.console.print(f"[dim]The full story is saved in {place} (id {story.id}).[/]")
 
-    def take_turn(self, story: Story, text: str) -> None:
+    def take_turn(self, story: Story, text: str, **mode) -> None:
         printer = StreamPrinter(self.console)
         try:
-            result = self.engine.play(story, text, on_event=printer)
+            result = self.engine.play(story, text, on_event=printer, **mode)
+        except modes.ModeError as exc:
+            printer.finish()
+            self.console.print(f"[red]{escape(str(exc))}[/]")
+            return
         except LLMError as exc:
             printer.finish()
             self.console.print(f"[red]The storyteller stumbled: {escape(str(exc))}[/] Try again.")
@@ -338,7 +536,7 @@ def main(argv: list[str] | None = None) -> None:
 
         sys.exit(run_check(console=console))
     settings = Settings.from_env()
-    storage = JSONStorage(settings.save_dir)
+    storage = create_storage(settings)
     engine = StoryEngine(create_llm(settings), settings, storage)
     console.print(Panel.fit("[bold magenta]Immersive Storytelling Agent[/]\n"
                             f"[dim]model: {settings.provider} / {settings.model_label}[/]"))

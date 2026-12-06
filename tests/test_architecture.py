@@ -187,7 +187,7 @@ def test_replacing_future_beats_keeps_history_and_unique_ids(engine):
     story, _ = engine.start("t")
     engine.play(story, "Climb the tower")
     new_plan = PlotPlan(central_conflict="A new conflict", target_turns=6, pacing_style="p", rationale="r",
-                        beats=[BeatSpec(act=2, title="X", description="d", tension_target=5)])
+                        beats=[BeatSpec(act=2, title="X", description="d", tension_target=5)], next_nodes=[])
     assert state_manager.replace_future_beats(story, new_plan, "test")
     titles = [b.title for b in story.outline.beats]
     assert titles == ["The silent bell", "X"] and story.outline.central_conflict == "A new conflict"
